@@ -918,6 +918,11 @@ namespace Backup.Desktop
             UpdateRemoteTaskActions();
             if (!IsFolderHistoryView)
             {
+                if (historyActiveTaskId != null)
+                {
+                    historyActiveTaskId = null;
+                    RefreshNodeSelector(null);
+                }
                 await RebuildWarehouseBrowserAsync(readSelectedWarehouse);
                 return;
             }
@@ -925,16 +930,19 @@ namespace Backup.Desktop
             warehouseDetailsGeneration++;
             var historyTasks = Workspace.Tasks.Where(value => !value.Deleted || Backend.Catalog.TaskHasNodes(value.Id)).ToList();
             var warehouse = Control<ComboBox>("StatusWarehouseFilter").SelectedItem as ChoiceRow;
-            if (historyActiveTaskId == null || !historyTasks.Any(value => value.Id == historyActiveTaskId))
-                historyActiveTaskId = CurrentTask != null && historyTasks.Any(value => value.Id == CurrentTask.Id) ? CurrentTask.Id : historyTasks.Select(value => value.Id).FirstOrDefault();
-            RefreshNodeSelector(historyActiveTaskId);
+            var selectedTreeNode = Control<TreeView>("HistoryTree").SelectedItem as BackupHistoryNode;
+            string taskId = historyTreeRepository == Backend.RepositoryId ? HistorySelectionTaskId(selectedTreeNode) : null;
+            if (taskId != null && !historyTasks.Any(value => value.Id == taskId))
+                taskId = null;
+            historyActiveTaskId = taskId;
+            RefreshNodeSelector(taskId);
             var selectedNode = SelectedBackupNode;
             string selectedNodeId = selectedNode == null ? null : selectedNode.Id;
             UpdateRemoteTaskActions();
             var topology = Backend.Catalog.LoadTopology();
             var workspace = JsonSettings.Decode(JsonSettings.Encode(Workspace), new WorkspaceDefinition());
             HashSet<string> members = warehouse == null || string.IsNullOrEmpty(warehouse.Id) ? null : new HashSet<string>(topology.ResolveDestinations(warehouse.Id));
-            bool reload = historyDirty || historyTaskId != historyActiveTaskId || historyNodeId != selectedNodeId;
+            bool reload = historyDirty || historyTaskId != taskId || historyNodeId != selectedNodeId;
             var previous = history;
             if (Grid("HistoryPreview").Items.Count == 0)
                 SetHistoryItems(new List<BackupHistoryNode>(), "正在读取本地清单");
@@ -950,8 +958,7 @@ namespace Backup.Desktop
                     var collected = new List<FileHistoryRow>();
                     foreach (var historyTask in historyTasks)
                     {
-                        var taskNodes = Backend.BackupNodesForBrowse(historyTask.Id);
-                        var taskNode = historyTask.Id == historyActiveTaskId ? selectedNode : taskNodes.FirstOrDefault();
+                        var taskNode = historyTask.Id == taskId ? selectedNode : Backend.BackupNodesForBrowse(historyTask.Id).FirstOrDefault();
                         if (taskNode == null)
                             continue;
                         bool missing;
@@ -975,11 +982,18 @@ namespace Backup.Desktop
             if (disposed || generation != historyBuildGeneration || !IsFolderHistoryView)
                 return;
             history = rows;
-            historyTaskId = historyActiveTaskId;
+            historyTaskId = taskId;
             historyNodeId = selectedNodeId;
             historyDirty = needsWarehouse;
             var state = CaptureHistoryView();
             var folder = PublishHistoryRoots(roots, state);
+            string displayedTaskId = HistorySelectionTaskId(state.TreeNode);
+            if (displayedTaskId != taskId)
+            {
+                historyActiveTaskId = displayedTaskId;
+                RefreshNodeSelector(displayedTaskId);
+                UpdateRemoteTaskActions();
+            }
             if (folder != null)
             {
                 historyFolderLoading = ShowTaskFolderAsync(folder, state);

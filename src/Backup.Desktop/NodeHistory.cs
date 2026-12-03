@@ -13,34 +13,18 @@ namespace Backup.Desktop
     {
         private string historyNodeId;
         private string historyActiveTaskId;
-        // The task view has no task selector: every task is a tree root.
-        // Selecting a node of another task makes it the active task and
-        // selects its latest version; the version selector still switches
-        // versions within the active task.
+        private static string HistorySelectionTaskId(BackupHistoryNode node)
+        {
+            while (node != null && node.Parent != null)
+                node = node.Parent;
+            return node != null && node.Entry == null && node.IsTaskRoot && node.NavigationScope != "__catalog__"
+                ? node.NavigationScope : null;
+        }
+
         private void SwitchHistoryTask(BackupHistoryNode node)
         {
-            if (node == null)
+            if (HistorySelectionTaskId(node) == historyActiveTaskId)
                 return;
-            string taskId = null;
-            for (var current = node; current != null; current = current.Parent)
-            {
-                if (current.IsTaskRoot)
-                {
-                    taskId = current.NavigationScope;
-                    break;
-                }
-
-                if (current.File != null && !string.IsNullOrEmpty(current.File.TaskId))
-                {
-                    taskId = current.File.TaskId;
-                    break;
-                }
-            }
-
-            if (string.IsNullOrEmpty(taskId) || taskId == "__catalog__" || taskId == historyActiveTaskId)
-                return;
-            historyActiveTaskId = taskId;
-            RefreshNodeSelector(taskId);
             historyDirty = true;
             RebuildHistory();
         }

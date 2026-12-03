@@ -48,7 +48,8 @@ namespace Backup.Desktop
             var task = SelectedRemoteTask();
             Button("CompactTaskArchives").IsEnabled = false;
             Button("DeleteBackupNode").IsEnabled = !MutationBlocked && SelectedBackupNode != null;
-            Control<ComboBox>("HistoryNodeSelector").IsEnabled = !disposed && !closeAfterWork;
+            var versions = Control<ComboBox>("HistoryNodeSelector");
+            versions.IsEnabled = !disposed && !closeAfterWork && versions.HasItems;
             Button("CompactTaskArchives").ToolTip = task != null && task.RecoveryPendingConfirmation ? "请先完成恢复并确认导入的任务，再清理失效文件。" : "重新整合全部仓库的有效文件，完成后清理旧包。";
         }
 

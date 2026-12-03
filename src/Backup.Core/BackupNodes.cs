@@ -109,7 +109,10 @@ namespace Backup.Core
         {
             nowUtc = nowUtc.ToUniversalTime();
             zone = zone ?? TimeZoneInfo.Local;
-            DateTime hourly = nowUtc.AddHours(-24), daily = nowUtc.AddMonths(-1);
+            DateTime hourly = nowUtc.AddHours(-24);
+            DateTime daily = nowUtc.AddDays(-7);
+            DateTime weekly = nowUtc.AddMonths(-1);
+            DateTime monthly = nowUtc.AddYears(-1);
             var ordered = nodes.OrderBy(n => n.CreatedUtc).ThenBy(n => n.Id, StringComparer.Ordinal).ToList();
             var live = ordered.Where(n => !oldestAllowed.HasValue || n.CreatedUtc >= oldestAllowed.Value).ToList();
             var keep = new HashSet<string>();
@@ -122,11 +125,15 @@ namespace Backup.Core
                     bucket = "H" + local.ToString("yyyyMMddHH", CultureInfo.InvariantCulture);
                 else if (node.CreatedUtc >= daily)
                     bucket = "D" + local.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-                else
+                else if (node.CreatedUtc >= weekly)
                 {
                     DateTime monday = local.Date.AddDays(-(((int)local.DayOfWeek + 6) % 7));
                     bucket = "W" + monday.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
                 }
+                else if (node.CreatedUtc >= monthly)
+                    bucket = "M" + local.ToString("yyyyMM", CultureInfo.InvariantCulture);
+                else
+                    bucket = "Y" + local.ToString("yyyy", CultureInfo.InvariantCulture);
 
                 if (buckets.Add(bucket))
                     keep.Add(node.Id);

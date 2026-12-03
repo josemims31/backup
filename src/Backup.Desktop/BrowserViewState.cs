@@ -553,9 +553,10 @@ namespace Backup.Desktop
             }
 
             if (folder == null && IsFolderHistoryView)
-                folder = roots.FirstOrDefault();
+                folder = roots.FirstOrDefault(node => node.NavigationScope == historyActiveTaskId) ?? roots.FirstOrDefault();
             bool fallback = state.Valid && state.Folder != null && !nodes.ContainsKey(state.Folder);
-            if (folder != null && selected == null && state.Valid && (fallback || state.TreeSelection != null))
+            if (folder != null && selected == null && state.Valid && (fallback || state.TreeSelection != null) &&
+                (!IsFolderHistoryView || historyActiveTaskId != null && HistorySelectionTaskId(folder) == historyActiveTaskId))
                 selected = folder;
             browserViewChanges++;
             try
@@ -592,6 +593,8 @@ namespace Backup.Desktop
             var tree = Control<TreeView>("HistoryTree");
             string key = HistoryKey(folder);
             bool same = state.RowsValid && state.RowsFolder == key;
+            bool restoreFolderSelection = !IsFolderHistoryView ||
+                historyActiveTaskId != null && HistorySelectionTaskId(folder) == historyActiveTaskId;
             bool lost = false;
             browserViewChanges++;
             try
@@ -604,7 +607,7 @@ namespace Backup.Desktop
                     lost = state.Grid.Restore(grid, HistoryKey);
                 Text("HistoryEmptyNotice").Text = empty;
                 Text("HistoryEmptyNotice").Visibility = rows == null || rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-                if (lost && folder != null)
+                if (lost && folder != null && restoreFolderSelection)
                     folder.IsSelected = true;
             }
             finally
@@ -616,7 +619,9 @@ namespace Backup.Desktop
             var selected = grid.SelectedItem as BackupHistoryNode;
             if (selected != null)
                 ShowHistoryDetails(selected);
-            var treeTarget = lost ? folder : state.TreeNode ?? folder;
+            var treeTarget = state.TreeNode;
+            if (restoreFolderSelection && (lost || treeTarget == null))
+                treeTarget = folder;
             int version = ++historyViewVersion, input = browserInputVersion;
             Window.Dispatcher.BeginInvoke(
                 new Action(delegate
