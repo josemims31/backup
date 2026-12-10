@@ -236,7 +236,8 @@ namespace Backup.Core
                     }
                     catch (Exception error)
                     {
-                        global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/ArchiveMaintenance.cs:RepairParallel", error);
+                        if (!(error is RepairUploadSkippedException))
+                            global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/ArchiveMaintenance.cs:RepairParallel", error);
                         if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                             throw;
                         failures.Enqueue(error);
@@ -252,7 +253,8 @@ namespace Backup.Core
             }
 
             if (!failures.IsEmpty)
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures.FirstOrDefault(error => error is NoReadableReplicaException) ?? failures.First()).Throw();
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures.FirstOrDefault(error => error is NoReadableReplicaException) ??
+                    failures.FirstOrDefault(error => !(error is RepairUploadSkippedException)) ?? failures.First()).Throw();
         }
 
         private void RepairObjects(IList<ObjectRecord> items, Action<ObjectRecord> work)
@@ -378,6 +380,9 @@ namespace Backup.Core
         }
 
         public Action<long> BeforeRetiredDeletion;
+        public Func<long, string, bool> IncludeReconciliationTarget;
+        public bool PreserveOtherCopies;
+        public ISet<Tuple<string, string>> ObservedCopies;
         public ISet<string> RetiredDeletionDestinations;
         public string RetiredDeletionGroupId;
         public ArchiveMaintenance(BackupCatalog value, DestinationAdapterRegistry registry)
@@ -425,6 +430,8 @@ namespace Backup.Core
                 IManagedBackupDestination target = null;
                 try
                 {
+                    if (adapters.RepairUploads != null)
+                        adapters.RepairUploads.RequireWritable(id);
                     target = OpenTransfer(id);
                     target.PrepareWrite();
                     ready.Add(id, target);
@@ -432,10 +439,12 @@ namespace Backup.Core
                 }
                 catch (Exception error)
                 {
-                    global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/ArchiveMaintenance.cs:PrepareRepairWrites", error);
+                    if (!(error is RepairUploadSkippedException))
+                        global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/ArchiveMaintenance.cs:PrepareRepairWrites", error);
                     if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                         throw;
-                    failed.Add(id, error);
+                    var skip = adapters.RepairUploads == null ? null : adapters.RepairUploads.BlockIfCapacityError(id, error);
+                    failed.Add(id, skip ?? error);
                 }
                 finally
                 {
@@ -450,6 +459,8 @@ namespace Backup.Core
 
         private IManagedBackupDestination TakePreparedRepairWrite(string id, IDictionary<string, IManagedBackupDestination> ready, IDictionary<string, Exception> failed)
         {
+            if (adapters.RepairUploads != null)
+                adapters.RepairUploads.RequireWritable(id);
             IManagedBackupDestination target;
             lock (ready)
                 if (ready.TryGetValue(id, out target))
@@ -471,6 +482,9 @@ namespace Backup.Core
             {
                 global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/ArchiveMaintenance.cs:TakePreparedRepairWrite", diagnosticFailure);
                 adapters.Release(target);
+                var skip = adapters.RepairUploads == null ? null : adapters.RepairUploads.BlockIfCapacityError(id, diagnosticFailure);
+                if (skip != null)
+                    throw skip;
                 throw;
             }
         }
@@ -652,7 +666,8 @@ namespace Backup.Core
                     reader = OpenTransfer(source);
                     var bytes = ArchiveObjectIO.ReadVerified(reader, item, Control, adapters.Transfers, buffer, written => UpdateRepairDownload(download, written));
                     catalog.RecordDownloadedContentVerified(id, source, item);
-                    available.Add(source);
+                    if (!ObservedCopy(source, item.Name))
+                        available.Add(source);
                     return bytes;
                 }
                 catch (ArchiveContentMismatchException)
@@ -687,6 +702,40 @@ namespace Backup.Core
             throw new NoReadableReplicaException();
         }
 
+        private HashSet<string> MatchedRepairSources(ObjectRecord item, IList<StoredCopy> copies, ISet<string> selected, out Exception unavailable)
+        {
+            if (selected == null)
+                return MatchedCopies(item, copies, out unavailable);
+            var matched = MatchedCopies(item, copies.Where(copy => selected.Contains(copy.DestinationId)), out unavailable);
+            if (matched.Count == 0 && ObservedCopies != null)
+            {
+                Exception checkFailure;
+                var candidates = selected.Where(id => ObservedCopy(id, item.Name)).Select(id => new StoredCopy { DestinationId = id, Object = item });
+                matched = MatchedCopies(item, candidates, out checkFailure);
+                unavailable = unavailable ?? checkFailure;
+            }
+            if (matched.Count == 0)
+            {
+                Exception fallback;
+                matched = MatchedCopies(item, copies.Where(copy => !selected.Contains(copy.DestinationId)), out fallback);
+                unavailable = unavailable ?? fallback;
+            }
+            return matched;
+        }
+
+        private bool ObservedCopy(string destination, string name)
+        {
+            return ObservedCopies != null && ObservedCopies.Contains(Tuple.Create(destination, name));
+        }
+
+        private ISet<string> SelectedRepairRepositories(StorageTopology targets)
+        {
+            if (!PreserveOtherCopies)
+                return null;
+            var roots = targets.PolicyRoots ?? targets.Groups.Select(group => group.Id).ToList();
+            return new HashSet<string>(roots.SelectMany(root => targets.ResolveDestinations(root, false)));
+        }
+
         public void Migrate(long id, StorageTopology targets, int copies)
         {
             using (BeginOperation())
@@ -701,7 +750,8 @@ namespace Backup.Core
                     return;
                 }
 
-                if (catalog.HasOutstandingTransfer(id))
+                var selectedDestinations = SelectedRepairRepositories(targets);
+                if (catalog.HasOutstandingTransfer(id, selectedDestinations))
                     throw new IOException("归档仍有待核对的原始上传，暂不迁移。");
                 var objects = catalog.GetObjects(id);
                 if (objects.Count == 0)
@@ -712,7 +762,7 @@ namespace Backup.Core
                 foreach (var item in objects)
                 {
                     Exception unavailable;
-                    var found = MatchedCopies(item, existing.Where(copy => copy.Object.Name == item.Name), out unavailable);
+                    var found = MatchedRepairSources(item, existing.Where(copy => copy.Object.Name == item.Name).ToList(), selectedDestinations, out unavailable);
                     if (found.Count == 0)
                     {
                         if (unavailable != null)
@@ -725,14 +775,15 @@ namespace Backup.Core
 
                 var reusable = matched.ToDictionary(
                     pair => pair.Key,
-                    pair => new HashSet<string>(pair.Value.Where(destination => !states.ContainsKey(destination + "\0" + pair.Key) ||
+                    pair => new HashSet<string>(pair.Value.Where(destination => !ObservedCopy(destination, pair.Key) && (!states.ContainsKey(destination + "\0" + pair.Key) ||
                     states[destination + "\0" +
-                    pair.Key] != "content-damaged"))
+                    pair.Key] != "content-damaged")))
                 );
                 var sources = new HashSet<string>(existing.Select(copy => copy.DestinationId).Where(destination => objects.All(item => reusable[item.Name].Contains(destination))));
                 // Old publication cleanup may have failed after the new copy was committed.
                 // Keep registered partial replicas: their matching objects can be reused.
-                RemoveRetired(id);
+                if (!PreserveOtherCopies)
+                    RemoveRetired(id);
                 var usage = catalog.GetUsage().Select(u => new DestinationUsage { DestinationId = u.DestinationId, UsedBytes = u.UsedBytes, ReservedBytes = u.ReservedBytes }).ToList();
                 long budget = objects.Sum(o => o.Size);
                 var stages = catalog.GetReplicaStages(id);
@@ -820,8 +871,17 @@ namespace Backup.Core
 
                                     StoredCopy known;
                                     knownCopies.TryGetValue(Tuple.Create(place.DestinationId, item.Name), out known);
-                                    if (known == null && destination.Stat(item.Name).Exists)
-                                        throw new IOException("目标存在未登记的同名对象，拒绝覆盖。");
+                                    if (known == null)
+                                    {
+                                        var current = destination.Stat(item.Name);
+                                        if (current.Exists)
+                                        {
+                                            if (!ObservedCopy(destination.Id, item.Name) || current.Name != item.Name || current.Size != item.Size)
+                                                throw new IOException("目标存在未登记的同名对象，拒绝覆盖。");
+                                            catalog.CommitObjectCopy(plan, plan.Placements[0], item);
+                                            return;
+                                        }
+                                    }
                                     catalog.ReplicaIntent(plan.Placements[0].GroupId, item.Name);
                                     if (known != null)
                                     {
@@ -833,6 +893,7 @@ namespace Backup.Core
                                     var uploader = new RetryUploader(new[] { destination }, RetryUploader.DefaultAttempts)
                                     {
                                         Transfers = adapters.Transfers,
+                                        RepairUploads = adapters.RepairUploads,
                                         Progress = p =>
                                         {
                                             ReportUploadProgress(p);
@@ -862,8 +923,9 @@ namespace Backup.Core
                     }
                 }
                 );
-                catalog.PublishReplicaPlan(id, desired);
-                RemoveRetired(id, true);
+                catalog.PublishReplicaPlan(id, desired, PreserveOtherCopies);
+                if (!PreserveOtherCopies)
+                    RemoveRetired(id, true);
             }
         }
     }

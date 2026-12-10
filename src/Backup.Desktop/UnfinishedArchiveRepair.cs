@@ -8,7 +8,7 @@ namespace Backup.Desktop
 {
     public sealed partial class DesktopBackend
     {
-        private bool RebuildUnfinishedArchiveFromSources(long id, BackupTaskDefinition task, Action<string> report)
+        private bool RebuildUnfinishedArchiveFromSources(long id, BackupTaskDefinition task, Action<string> report, IList<string> targets = null)
         {
             var node = Catalog.GetLocalBackupNodes(task.Id).SingleOrDefault();
             if (node == null)
@@ -69,7 +69,9 @@ namespace Backup.Desktop
             }
 
             RepackPolicy policy;
-            if (Catalog.GetReplicaPools(id).Count > 0 || Catalog.VolumePlacements(id).Count > 0)
+            if (targets != null)
+                policy = new RepackPolicy { Roots = targets.ToList(), Copies = targets.Count, Password = Catalog.GetArchivePassword(id) };
+            else if (Catalog.GetReplicaPools(id).Count > 0 || Catalog.VolumePlacements(id).Count > 0)
                 policy = OriginalRepackPolicy(archive);
             else
                 policy = new RepackPolicy

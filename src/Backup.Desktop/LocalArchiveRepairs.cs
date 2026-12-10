@@ -29,7 +29,9 @@ namespace Backup.Desktop
             var errors = new List<string>();
             if (pending.Count == 0)
                 return errors;
-            var latestTargets = LatestArchiveTargets(workspace, taskIds);
+            var context = maintenanceSearch.Value;
+            var selection = context == null ? null : context.RepairSelection;
+            var latestTargets = LatestArchiveTargets(workspace, taskIds, selection: selection);
             foreach (var group in pending.Where(item => taskIds == null || taskIds.Contains(item.TaskId)).GroupBy(item => item.TaskId).ToList())
             {
                 var nodeRevision = group.Key.StartsWith("__node__:", StringComparison.Ordinal) ? Catalog.NodeRevisions().FirstOrDefault(n => Catalog.GetArchive(n.ArchiveId).TaskId == group.Key) : null;
@@ -70,6 +72,15 @@ namespace Backup.Desktop
                         // after the peer repair fails and history ownership is excluded.
                         foreach (var item in group)
                         {
+                            var archive = Catalog.GetArchive(item.ArchiveId);
+                            List<string> targets;
+                            bool latest = latestTargets.TryGetValue(item.ArchiveId, out targets);
+                            if (selection != null && (!latest || targets.Count == 0))
+                            {
+                                targets = selection.ArchiveRoots[item.ArchiveId];
+                                if (targets.Count == 0)
+                                    targets = selection.TaskRoots[selection.Owners[item.ArchiveId]].Take(1).ToList();
+                            }
                             bool sourceAttempted = false;
                             try
                             {
@@ -77,38 +88,40 @@ namespace Backup.Desktop
                                     !Catalog.IntegrityCopyStates(item.ArchiveId).Values.Any(state => state.StartsWith("unavailable", StringComparison.Ordinal)))
                                 {
                                     sourceAttempted = true;
-                                    if (RebuildUnfinishedArchiveFromSources(item.ArchiveId, task, report))
+                                    if (RebuildUnfinishedArchiveFromSources(item.ArchiveId, task, report, selection == null ? null : targets))
                                         continue;
                                 }
 
-                                var archive = Catalog.GetArchive(item.ArchiveId);
-                                var original = OriginalRepackPolicy(archive);
-                                List<string> targets;
-                                bool latest = latestTargets.TryGetValue(item.ArchiveId, out targets);
-                                if (!latest)
-                                    targets = original.Roots;
+                                if (targets == null)
+                                    targets = OriginalRepackPolicy(archive).Roots;
                                 new ArchiveMaintenance(Catalog, Adapters(true, true))
                                 {
                                     Control = ActiveBackup,
                                     Report = report,
                                     UploadProgress = ReportTransferNotice,
+                                    PreserveOtherCopies = selection != null,
+                                    ObservedCopies = selection == null ? null : context.ObservedRepairCopies,
                                     BeforeRetiredDeletion = id => PublishMigrationCatalogs(new HashSet<long> { id }, null, report, synchronize)
-                                }.Migrate(item.ArchiveId, Catalog.LoadTopology().Scope(targets), latest ? targets.Count : original.Copies);
+                                }.Migrate(item.ArchiveId, Catalog.LoadTopology().Scope(targets), latest || selection != null ? targets.Count : archive.TargetCopies);
                                 Catalog.ClearArchiveUnrepairable(item.ArchiveId);
+                            }
+                            catch (RepairUploadSkippedException error)
+                            {
+                                errors.Add(error.Message);
                             }
                             catch (Exception error)
                             {
                                 if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                                     throw;
                                 if (nodeRevision != null && error is IOException && RebuildNodePackageFromCache(nodeRevision, task, report,
-                                    latestTargets.ContainsKey(item.ArchiveId) ? latestTargets[item.ArchiveId] : OriginalRepackPolicy(Catalog.GetArchive(item.ArchiveId)).Roots))
+                                    targets ?? OriginalRepackPolicy(archive).Roots))
                                     continue;
                                 if (nodeRevision == null && error is IOException && (!sourceAttempted || error is NoReadableReplicaException))
                                     try
                                     {
-                                        if (error is NoReadableReplicaException && RebuildFileReplicaArchive(item.ArchiveId, task, report))
+                                        if (error is NoReadableReplicaException && RebuildFileReplicaArchive(item.ArchiveId, task, report, selection == null ? null : targets))
                                             continue;
-                                        if (!sourceAttempted && RebuildUnfinishedArchiveFromSources(item.ArchiveId, task, report))
+                                        if (!sourceAttempted && RebuildUnfinishedArchiveFromSources(item.ArchiveId, task, report, selection == null ? null : targets))
                                             continue;
                                     }
                                     catch (Exception sourceError)

@@ -58,7 +58,7 @@ namespace Backup.Desktop
                     if (string.IsNullOrEmpty(item.DestinationId) || string.IsNullOrEmpty(item.ObjectName))
                         return;
                     string key = item.DestinationId + "\0" + item.ObjectName;
-                    if (item.State == "copy-complete")
+                    if (item.State == "copy-complete" || item.State == "upload-cancelled")
                     {
                         if (!transfers.Remove(key))
                             return;

@@ -137,7 +137,8 @@ namespace Backup.Desktop
         }
 
         private Dictionary<long, List<string>> LatestArchiveTargets(WorkspaceDefinition workspace, ISet<string> taskIds,
-            IDictionary<long, ISet<string>> recorded = null, Action<BackupTaskDefinition> unresolved = null, Func<BackupNode, TaskPolicyReferences> resolve = null)
+            IDictionary<long, ISet<string>> recorded = null, Action<BackupTaskDefinition> unresolved = null, Func<BackupNode, TaskPolicyReferences> resolve = null,
+            IntegritySelection selection = null)
         {
             var result = new Dictionary<long, List<string>>();
             recorded = recorded ?? Catalog.RecordedArchivePolicyRoots();
@@ -147,6 +148,9 @@ namespace Backup.Desktop
                 var latest = Catalog.GetNodes(task.Id).FirstOrDefault();
                 if (latest == null)
                     continue;
+                List<string> selected = selection == null ? task.TargetIds : selection.TaskRoots[task.Id];
+                if (selected.Count == 0 || selection != null && !selection.Includes(latest.ArchiveId))
+                    continue;
                 var references = NodePolicyReferences(latest);
                 if (references == null && resolve != null)
                     references = resolve(latest);
@@ -155,24 +159,56 @@ namespace Backup.Desktop
                 var ids = references == null ? new HashSet<long> { latest.ArchiveId } : references.Archives;
                 foreach (long id in ids)
                 {
+                    if (selection != null && !selection.Includes(id))
+                        continue;
                     List<string> roots;
                     if (!result.TryGetValue(id, out roots))
                         result[id] = roots = new List<string>();
                     ISet<string> own;
                     if (recorded.TryGetValue(id, out own))
-                        roots.AddRange(own.Where(root => !roots.Contains(root)));
+                        roots.AddRange(own.Where(root => (selection == null || selected.Contains(root)) && !roots.Contains(root)));
                 }
+                if (selection != null)
+                    result[latest.ArchiveId] = new List<string>(selected);
                 var metadata = result[latest.ArchiveId];
-                metadata.AddRange(task.TargetIds.Where(root => !metadata.Contains(root)));
+                metadata.AddRange(selected.Where(root => !metadata.Contains(root)));
                 if (references != null)
                     foreach (var fileArchives in references.FileArchives)
                     {
-                        var missing = task.TargetIds.Except(RecordedFileRoots(fileArchives, recorded), StringComparer.Ordinal);
-                        var roots = result[fileArchives[0]];
+                        List<string> roots;
+                        if (!result.TryGetValue(fileArchives[0], out roots))
+                            continue;
+                        var missing = selected.Except(RecordedFileRoots(fileArchives, recorded), StringComparer.Ordinal);
                         roots.AddRange(missing.Where(root => !roots.Contains(root)));
                     }
             }
             return result;
+        }
+
+        private bool SelectionCoversArchive(ArchiveSummary archive, AllBackupCheckResult review, StorageTopology topology)
+        {
+            var selection = review.Selection;
+            var roots = selection.ArchiveRoots[archive.ArchiveId];
+            if (roots.Count > 0)
+                return roots.SelectMany(root => topology.ResolveDestinations(root, false)).Any(review.UnavailableRepositories.Contains) ||
+                    Catalog.CoversArchivePolicy(archive.ArchiveId, topology.Scope(roots), roots.Count);
+            // A historical archive originally written only to a removed target
+            // still needs a usable copy. New targets are required only for the latest version.
+            return selection.TaskRoots[selection.Owners[archive.ArchiveId]].Any(root => topology.ResolveDestinations(root, false).Any(review.UnavailableRepositories.Contains) ||
+                Catalog.CoversArchivePolicy(archive.ArchiveId, topology.Scope(new[] { root }), 1));
+        }
+
+        private static IntegrityFinding MissingTargetCopies(ArchiveSummary archive)
+        {
+            return new IntegrityFinding {
+                ArchiveId = archive.ArchiveId,
+                ArchiveLevel = true,
+                Destination = "",
+                Name = archive.ArchiveName,
+                Status = "redundancy-shortfall",
+                RepairAction = "replace",
+                RequiresManualRepairConfirmation = true
+            };
         }
 
         private void ReviewLatestTaskTargets(AllBackupCheckResult review, StorageTopology topology, WorkspaceDefinition workspace = null,
@@ -182,31 +218,26 @@ namespace Backup.Desktop
             var scope = review.TaskIds == null ? null : new HashSet<string>(review.TaskIds);
             review.UnresolvedTaskPolicies.Clear();
             var latestTargets = LatestArchiveTargets(workspace ?? WorkspaceMigration.Load(Catalog), scope, recorded,
-                task => review.UnresolvedTaskPolicies.Add(task.Name), resolve);
+                task => review.UnresolvedTaskPolicies.Add(task.Name), resolve, review.Selection);
+            var findings = review.Findings.Where(item => !item.ArchiveLevel).ToLookup(item => item.ArchiveId);
             foreach (var pair in latestTargets)
             {
                 ISet<string> roots;
                 // Missing ownership is handled by the existing manifest/reference
                 // diagnostics; it is not evidence of a newly selected target.
-                if (!recorded.TryGetValue(pair.Key, out roots) || roots.IsSupersetOf(pair.Value))
+                if (pair.Value.Count == 0 || !recorded.TryGetValue(pair.Key, out roots) || roots.IsSupersetOf(pair.Value))
                     continue;
                 var archive = Catalog.GetArchive(pair.Key);
                 if (review.ObsoleteIds.Contains(pair.Key) || review.ArchiveTasks != null && !review.ArchiveTasks.Contains(archive.TaskId) ||
                     archive.Status != "complete" && archive.Status != "repair-required" && archive.Status != "redundancy-shortfall" ||
-                    !Catalog.HasCompleteArchiveManifest(pair.Key) || Catalog.CoversArchivePolicy(pair.Key, topology.Scope(pair.Value), pair.Value.Count))
+                    !Catalog.HasCompleteArchiveManifest(pair.Key) || findings[pair.Key].Any(item => item.Status.StartsWith("unavailable", StringComparison.Ordinal)) ||
+                    pair.Value.SelectMany(root => topology.ResolveDestinations(root, false)).Any(review.UnavailableRepositories.Contains) ||
+                    Catalog.CoversArchivePolicy(pair.Key, topology.Scope(pair.Value), pair.Value.Count))
                     continue;
                 if (archive.Status != "repair-required")
                     Catalog.RecordInspectedArchiveProblem(pair.Key);
                 review.Findings.RemoveAll(item => item.ArchiveId == pair.Key && item.ArchiveLevel);
-                review.Findings.Add(new IntegrityFinding {
-                    ArchiveId = pair.Key,
-                    ArchiveLevel = true,
-                    Destination = "",
-                    Name = archive.ArchiveName,
-                    Status = "redundancy-shortfall",
-                    RepairAction = "replace",
-                    RequiresManualRepairConfirmation = true
-                });
+                review.Findings.Add(MissingTargetCopies(archive));
             }
         }
     }

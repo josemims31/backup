@@ -10,12 +10,14 @@ namespace Backup.Desktop
     public sealed partial class DesktopBackend
     {
         private BackupControl stoppedUploadCleanup;
-        private IList<string> DiscardInactiveUploadTemporaries(ISet<string> taskIds, Action<string> report, CancellationToken cancellation, ISet<long> archiveIds = null)
+        private IList<string> DiscardInactiveUploadTemporaries(ISet<string> taskIds, Action<string> report, CancellationToken cancellation, ISet<long> archiveIds = null,
+            IntegritySelection selection = null)
         {
             var errors = new List<string>();
             var owners = IntegrityTaskIds(taskIds);
             var definitions = Catalog.LoadTopology().Destinations.ToDictionary(item => item.Id);
             var stages = Catalog.PendingUploadStages().Where(item => (archiveIds == null || archiveIds.Contains(item.ArchiveId)) && (owners == null || owners.Contains(Catalog.GetArchive(item.ArchiveId).TaskId)) &&
+                (selection == null || selection.Includes(item.ArchiveId, item.DestinationId)) &&
                 !Catalog.OwnsUploadRetry(item.DestinationId, item.Name))
                 .ToList();
             var adapters = Adapters();
@@ -248,13 +250,16 @@ namespace Backup.Desktop
             }
         }
 
-        private IList<IntegrityFinding> CheckInterruptedBackups(DestinationAdapterRegistry adapters, ISet<string> taskIds, Action<string> report, bool applyCorrections = false)
+        private IList<IntegrityFinding> CheckInterruptedBackups(DestinationAdapterRegistry adapters, ISet<string> taskIds, Action<string> report, bool applyCorrections = false,
+            IntegritySelection selection = null)
         {
             var result = new List<IntegrityFinding>();
             var definitions = Catalog.LoadTopology().Destinations.ToDictionary(item => item.Id);
             using (adapters.BeginScope())
                 foreach (var archive in Catalog.InterruptedArchives(taskIds))
                 {
+                    if (selection != null && !selection.Includes(archive.ArchiveId))
+                        continue;
                     OperationCancellation.ThrowIfCancellationRequested();
                     if (ActiveBackup != null)
                         ActiveBackup.Checkpoint();
@@ -262,6 +267,12 @@ namespace Backup.Desktop
                         report("正在核对未完成归档：" + archive.ArchiveName);
                     var findings = new List<IntegrityFinding>();
                     var copies = Catalog.InterruptedCheckCopies(archive.ArchiveId);
+                    if (selection != null)
+                    {
+                        copies = copies.Where(copy => selection.Includes(archive.ArchiveId, copy.DestinationId)).ToList();
+                        if (copies.Count == 0)
+                            continue;
+                    }
                     foreach (var group in copies.GroupBy(copy => copy.DestinationId))
                     {
                         IBackupDestination adapter = null;
@@ -330,22 +341,24 @@ namespace Backup.Desktop
             return result;
         }
 
-        private IList<string> RepairInterruptedBackups(ISet<string> taskIds, Action<string> report, bool inspectFailed)
+        private IList<string> RepairInterruptedBackups(ISet<string> taskIds, Action<string> report, bool inspectFailed, IntegritySelection selection = null)
         {
             var errors = new List<string>();
-            var candidates = Catalog.InterruptedArchives(taskIds).Where(item => inspectFailed || item.Status == "damaged").ToList();
+            var candidates = Catalog.InterruptedArchives(taskIds).Where(item => (selection == null || selection.Includes(item.ArchiveId)) &&
+                (inspectFailed || item.Status == "damaged")).ToList();
             if (candidates.Count == 0)
                 return errors;
             // Reconcile ambiguous commits only on an explicit repair, never while checking.
             var ids = new HashSet<long>(candidates.Select(item => item.ArchiveId));
             var maintenance = new ArchiveMaintenance(Catalog, Adapters())
             {
-                Control = ActiveBackup
+                Control = ActiveBackup,
+                IncludeReconciliationTarget = selection == null ? null : (Func<long, string, bool>)selection.Includes
             };
             if (inspectFailed)
             {
                 errors.AddRange(maintenance.ReconcileVolumeTransfers(null, ids));
-                CheckInterruptedBackups(Adapters(), taskIds, report, true);
+                CheckInterruptedBackups(Adapters(), taskIds, report, true, selection);
             }
 
             foreach (string task in candidates.Select(archive => archive.TaskId).Distinct())
@@ -355,6 +368,9 @@ namespace Backup.Desktop
                 // Referenced data belongs to the repair queue, even when only a
                 // local unfinished version owns it. Never send it to stop cleanup.
                 if (Catalog.IsNodeArchive(archive.ArchiveId))
+                    continue;
+                if (selection != null && (Catalog.InterruptedCheckCopies(archive.ArchiveId).Any(copy => !selection.Includes(archive.ArchiveId, copy.DestinationId)) ||
+                    Catalog.PendingUploadStages().Any(stage => stage.ArchiveId == archive.ArchiveId && !selection.Includes(stage.ArchiveId, stage.DestinationId))))
                     continue;
                 if (archive.Status != "damaged" &&
                     (Catalog.HasOutstandingTransfer(archive.ArchiveId) || Catalog.PendingVolumeTransfers().Any(item => item.ArchiveId == archive.ArchiveId) ||
@@ -373,13 +389,14 @@ namespace Backup.Desktop
             return errors;
         }
 
-        private IList<IntegrityFinding> CheckOwnedTemporaryFiles(DestinationAdapterRegistry adapters, ISet<string> taskIds, ISet<long> excluded = null)
+        private IList<IntegrityFinding> CheckOwnedTemporaryFiles(DestinationAdapterRegistry adapters, ISet<string> taskIds, ISet<long> excluded = null, IntegritySelection selection = null)
         {
             var result = new List<IntegrityFinding>();
             var definitions = Catalog.LoadTopology().Destinations.ToDictionary(item => item.Id);
             var confirming = new HashSet<string>(Catalog.PendingVolumeTransfers().Where(item => item.AwaitingConfirmation || item.ConfirmationDamaged).Select(item => item.Placement.DestinationId + "\0" +
                 item.Object.Name));
             var pending = Catalog.PendingUploadStages().Where(item => (excluded == null || !excluded.Contains(item.ArchiveId)) && !confirming.Contains(item.DestinationId + "\0" + item.Name) &&
+                (selection == null || selection.Includes(item.ArchiveId, item.DestinationId)) &&
                 Catalog.CanInspectUploadTemporaries(item.ArchiveId) &&
                 (taskIds == null ||
                 taskIds.Contains(Catalog.GetArchive(item.ArchiveId)
@@ -447,14 +464,14 @@ namespace Backup.Desktop
                         }
                     }
 
-                    if (!unavailable && Catalog.GetArchive(archive.Key).Status != "failed" && Catalog.GetArchive(archive.Key).Status != "damaged")
+                    if (!unavailable && (selection == null || found) && Catalog.GetArchive(archive.Key).Status != "failed" && Catalog.GetArchive(archive.Key).Status != "damaged")
                         Catalog.RecordTemporaryProblem(archive.Key, found);
                 }
 
             return result;
         }
 
-        private IList<string> RepairOwnedTemporaryFiles(ISet<string> taskIds, bool inspectUnknown)
+        private IList<string> RepairOwnedTemporaryFiles(ISet<string> taskIds, bool inspectUnknown, IntegritySelection selection = null)
         {
             var known = Catalog.TemporaryProblemArchives(taskIds);
             var ids = new HashSet<long>(Catalog.PendingUploadStages().Where(item => Catalog.CanInspectUploadTemporaries(item.ArchiveId) && (inspectUnknown || known.Contains(item.ArchiveId)) &&
@@ -468,7 +485,8 @@ namespace Backup.Desktop
                 return new List<string>();
             var errors = new ArchiveMaintenance(Catalog, Adapters())
             {
-                Control = ActiveBackup
+                Control = ActiveBackup,
+                IncludeReconciliationTarget = selection == null ? null : (Func<long, string, bool>)selection.Includes
             }.ReconcileVolumeTransfers(null, ids);
             var remaining = new HashSet<long>(Catalog.PendingUploadStages().Select(item => item.ArchiveId));
             foreach (long id in ids)

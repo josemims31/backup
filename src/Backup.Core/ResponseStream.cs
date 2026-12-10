@@ -17,6 +17,7 @@ namespace Backup.Core
         private readonly IDisposable cancellation;
         private readonly TransferActivity activity;
         private readonly Action<Exception> onFailure;
+        internal Func<Exception, IOException> ClassifyFailure;
         private readonly long expectedRead;
         private long readBytes;
         private readonly CancellationToken ioCancellation;
@@ -58,7 +59,8 @@ namespace Backup.Core
                     global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/ResponseStream.cs:Failure", diagnosticFailure);
                 }
 
-            return error as IOException ?? (activity == null ? new IOException("远程数据传输失败（" + error.GetType().Name + "）：" + error.Message, error) : activity.Failure(error));
+            var classified = ClassifyFailure == null ? null : ClassifyFailure(error);
+            return classified ?? error as IOException ?? (activity == null ? new IOException("远程数据传输失败（" + error.GetType().Name + "）：" + error.Message, error) : activity.Failure(error));
         }
 
         public override bool CanRead

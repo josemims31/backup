@@ -10,6 +10,7 @@ namespace Backup.Desktop
     public sealed partial class MainWindowController
     {
         private bool historySummaryActive;
+        private bool historySummaryUsesSelection;
         private ISet<string> historySummaryScope;
         private DateTime historySummaryTime;
         private int historySummaryDirectoryErrors, historySummaryRepairErrors, historySummaryManagedFiles, historySummaryRegistrationIssues, historySummaryObsoleteArchives;
@@ -52,7 +53,12 @@ namespace Backup.Desktop
         {
             var catalog = Backend.Catalog;
             long stamp = catalog.DataChangeStamp;
-            var counts = catalog.GetRecordedIntegritySummary(taskIds == null ? null : new HashSet<string>(taskIds),
+            var counts = review != null && review.Selection != null ? new BackupIntegritySummary {
+                Copies = review.Findings.Count(item => !item.ArchiveLevel && item.ArchiveId > 0),
+                RepairCopies = review.RepairItems,
+                UnavailableCopies = review.Findings.Count(item => item.Status.StartsWith("unavailable", StringComparison.Ordinal)),
+                PendingCopies = review.Findings.Count(item => item.Status == "confirmation-pending")
+            } : catalog.GetRecordedIntegritySummary(taskIds == null ? null : new HashSet<string>(taskIds),
                 ObservedRecoveryObjects(catalog, review), Backend.CanRebuildFileArchiveFromPeers);
             return Tuple.Create(counts, stamp);
         }
@@ -80,6 +86,7 @@ namespace Backup.Desktop
             historySummaryObsoleteArchives = review == null ? 0 : review.ObsoleteIds.Count;
             historySummaryUnresolvedTaskPolicies = review == null ? 0 : review.UnresolvedTaskPolicies.Count;
             historySummaryActive = true;
+            historySummaryUsesSelection = review != null && review.Selection != null;
             historySummaryScope = taskIds == null ? null : new HashSet<string>(taskIds);
             historySummaryTime = DateTime.Now;
             historySummaryDirectoryErrors = directoryErrors;
@@ -96,7 +103,10 @@ namespace Backup.Desktop
             long stamp = Backend.Catalog.DataChangeStamp;
             if (historySummaryCounts == null || stamp != historySummaryStamp)
             {
-                historySummaryCounts = Backend.Catalog.GetRecordedIntegritySummary(historySummaryScope, ObservedRecoveryObjects(Backend.Catalog, Backend.LastIntegrityReview), Backend.CanRebuildFileArchiveFromPeers);
+                var review = Backend.LastIntegrityReview;
+                if (!historySummaryUsesSelection || review != null && review.Selection != null &&
+                    (historySummaryScope == null ? review.TaskIds == null : review.TaskIds != null && historySummaryScope.SetEquals(review.TaskIds)))
+                    historySummaryCounts = ReadIntegritySummary(historySummaryScope == null ? null : historySummaryScope.ToList(), review).Item1;
                 historySummaryStamp = stamp;
             }
 

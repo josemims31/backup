@@ -114,11 +114,11 @@ namespace Backup.Core
             });
         }
 
-        public void PublishVolumeMigration(ArchivePlan plan, IList<VolumeAssignment> assignments)
+        public void PublishVolumeMigration(ArchivePlan plan, IList<VolumeAssignment> assignments, ISet<string> preserveOtherCopiesOutside = null)
         {
             Transaction(delegate
             {
-                if (HasOutstandingTransfer(plan.ArchiveId))
+                if (HasOutstandingTransfer(plan.ArchiveId, preserveOtherCopiesOutside))
                     throw new IOException("分卷传输仍待核对，旧布局保留。");
                 var objects = GetObjects(plan.ArchiveId);
                 var counts = assignments.GroupBy(item => item.Object.Name).ToDictionary(group => group.Key, group => group.Count());
@@ -128,10 +128,16 @@ namespace Backup.Core
                     if (Scalar("SELECT count(*) FROM object_copies WHERE name=? AND destination_id=? AND state='present'", a.Object.Name, a.Placement.DestinationId) != 1)
                         throw new IOException("新分卷未完整验证，禁止移除旧副本。");
                 var retained = new HashSet<Tuple<string, string>>(assignments.Select(item => Tuple.Create(item.Object.Name, item.Placement.DestinationId)));
-                foreach (var old in GetCopies(plan.ArchiveId).Where(c => !retained.Contains(Tuple.Create(c.Object.Name, c.DestinationId))))
-                    database.Execute("INSERT OR IGNORE INTO retired_objects(name,destination_id,archive_id,size,group_id) VALUES(?,?,?,?,?)", old.Object.Name, old.DestinationId, plan.ArchiveId, old.Object.Size, old.GroupId);
-                database.Execute("DELETE FROM object_copies WHERE name IN(SELECT name FROM objects WHERE archive_id=?)", plan.ArchiveId);
-                database.Execute("UPDATE placements SET stored=0,reserved=0,status='retired' WHERE archive_id=?", plan.ArchiveId);
+                var previous = GetCopies(plan.ArchiveId);
+                if (preserveOtherCopiesOutside != null)
+                    PreserveUnassignedCopies(plan.ArchiveId, previous, retained, true);
+                else
+                {
+                    foreach (var old in previous.Where(c => !retained.Contains(Tuple.Create(c.Object.Name, c.DestinationId))))
+                        database.Execute("INSERT OR IGNORE INTO retired_objects(name,destination_id,archive_id,size,group_id) VALUES(?,?,?,?,?)", old.Object.Name, old.DestinationId, plan.ArchiveId, old.Object.Size, old.GroupId);
+                    database.Execute("DELETE FROM object_copies WHERE name IN(SELECT name FROM objects WHERE archive_id=?)", plan.ArchiveId);
+                    database.Execute("UPDATE placements SET stored=0,reserved=0,status='retired' WHERE archive_id=?", plan.ArchiveId);
+                }
                 SavePools(plan.ArchiveId, plan.Pools);
                 foreach (var a in assignments)
                 {
@@ -266,6 +272,7 @@ namespace Backup.Core
             {
                 var errors = new List<string>();
                 foreach (var pending in catalog.PendingVolumeTransfers().Where(p => (archiveIds == null || archiveIds.Contains(p.ArchiveId)) &&
+                    (IncludeReconciliationTarget == null || IncludeReconciliationTarget(p.ArchiveId, p.Placement.DestinationId)) &&
                     (taskId == null ||
                     catalog.GetArchive(p.ArchiveId).TaskId == taskId)))
                     try
@@ -334,6 +341,7 @@ namespace Backup.Core
 
                 var confirming = new HashSet<string>(catalog.PendingVolumeTransfers().Where(item => item.AwaitingConfirmation).Select(item => item.Placement.DestinationId + "\0" + item.Object.Name));
                 foreach (var pending in catalog.PendingUploadStages().Where(p => !confirming.Contains(p.DestinationId + "\0" + p.Name) && (archiveIds == null || archiveIds.Contains(p.ArchiveId)) &&
+                    (IncludeReconciliationTarget == null || IncludeReconciliationTarget(p.ArchiveId, p.DestinationId)) &&
                     (taskId == null ||
                     catalog.GetArchive(p.ArchiveId)
                     .TaskId == taskId)))
@@ -357,7 +365,8 @@ namespace Backup.Core
 
         private void MigrateVolumes(long id, StorageTopology targets, int copies)
         {
-            if (catalog.HasOutstandingTransfer(id))
+            var selectedDestinations = SelectedRepairRepositories(targets);
+            if (catalog.HasOutstandingTransfer(id, selectedDestinations))
                 throw new IOException("分卷上传仍待核对，暂不迁移。");
             var plan = catalog.PlanVolumeMigration(id, targets, copies);
             var assignments = new List<VolumeAssignment>();
@@ -369,8 +378,9 @@ namespace Backup.Core
             {
                 var existing = copiesByObject[item.Name].ToList();
                 Exception unavailable;
-                var matched = MatchedCopies(item, existing, out unavailable);
-                var available = new HashSet<string>(matched.Where(destination => !states.ContainsKey(destination + "\0" + item.Name) || states[destination + "\0" + item.Name] != "content-damaged"));
+                var matched = MatchedRepairSources(item, existing, selectedDestinations, out unavailable);
+                var available = new HashSet<string>(matched.Where(destination => !ObservedCopy(destination, item.Name) &&
+                    (!states.ContainsKey(destination + "\0" + item.Name) || states[destination + "\0" + item.Name] != "content-damaged")));
                 foreach (string destination in available)
                     catalog.MarkMatchedVolumeCopy(item.Name, destination);
                 if (matched.Count == 0)
@@ -392,7 +402,7 @@ namespace Backup.Core
                     lock (migrationGate)
                         routes = available.Count == 0 ? new List<VolumeAssignment>() : catalog.ChooseVolumeAssignments(plan, item, available);
                     PrepareRepairWrites(routes.Where(route => !available.Contains(route.Placement.DestinationId)).Select(route => route.Placement.DestinationId), ready, failed);
-                    if (available.Count == 0 || routes.Any(route => !available.Contains(route.Placement.DestinationId)))
+                    if (available.Count == 0 || routes.Any(route => !available.Contains(route.Placement.DestinationId) && !ObservedCopy(route.Placement.DestinationId, item.Name)))
                     {
                         memory = repairMemory.WaitReserve(item.Size, RepairCancellation);
                         bytes = ReadRepairSource(id, item, available, matched);
@@ -411,16 +421,28 @@ namespace Backup.Core
                                 continue;
                             }
 
-                            if (bytes == null)
-                                throw new IOException("修复目标已变化，请重新核对。");
                             IManagedBackupDestination target = null;
                             bool retained = false;
                             try
                             {
                                 target = TakePreparedRepairWrite(route.Placement.DestinationId, ready, failed);
                                 var known = existing.FirstOrDefault(c => c.DestinationId == route.Placement.DestinationId);
-                                if (known == null && (target.Stat(item.Name).Exists || target.Stat(item.Name + ".partial").Exists))
-                                    throw new IOException("目标已有未登记的同名对象，拒绝覆盖。");
+                                if (known == null)
+                                {
+                                    var current = target.Stat(item.Name);
+                                    if (current.Exists && ObservedCopy(target.Id, item.Name) &&
+                                        current.Name == item.Name && current.Size == item.Size)
+                                    {
+                                        catalog.ReserveStagedVolume(plan, route);
+                                        catalog.CommitStagedVolume(plan, route);
+                                        assignments.Add(route);
+                                        continue;
+                                    }
+                                    if (current.Exists || target.Stat(item.Name + ".partial").Exists)
+                                        throw new IOException("目标已有未登记的同名对象，拒绝覆盖。");
+                                }
+                                if (bytes == null)
+                                    throw new IOException("修复目标已变化，请重新核对。");
                                 if (known != null)
                                 {
                                     target.DeleteObject(item.Name);
@@ -433,7 +455,8 @@ namespace Backup.Core
                             }
                             catch (Exception error)
                             {
-                                global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/VolumeMaintenance.cs:MigrateVolumes", error);
+                                if (!(error is RepairUploadSkippedException))
+                                    global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/VolumeMaintenance.cs:MigrateVolumes", error);
                                 if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                                     throw;
                                 preparationErrors.Add(error);
@@ -461,6 +484,7 @@ namespace Backup.Core
                             var uploader = new RetryUploader(new[] { (IBackupDestination)target }, RetryUploader.DefaultAttempts)
                             {
                                 Transfers = adapters.Transfers,
+                                RepairUploads = adapters.RepairUploads,
                                 Progress = p =>
                                 {
                                     ReportUploadProgress(p);
@@ -481,10 +505,15 @@ namespace Backup.Core
                         }
                         catch (Exception e)
                         {
-                            global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/VolumeMaintenance.cs:MigrateVolumes", e);
+                            var skipped = e as RepairUploadSkippedException;
+                            if (skipped == null)
+                                global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/VolumeMaintenance.cs:MigrateVolumes", e);
                             bool uncertain = uploaded || catalog.UploadStages(route.Placement.DestinationId, item.Name).Count > 0 ||
                                 e is TransferReconciliationRequiredException && !catalog.HasUnstartedVolume(item.Name, route.Placement.DestinationId);
-                            catalog.FailVolumeCopy(plan, route.Placement, item, uncertain);
+                            if (uncertain && skipped != null && skipped.Rejected && !uploaded && !catalog.HasUnresolvedOpenListUpload(route.Placement.DestinationId, item.Name))
+                                catalog.MarkUploadConfirmationPending(plan.ArchiveId, item.Name, route.Placement.DestinationId, true);
+                            else
+                                catalog.FailVolumeCopy(plan, route.Placement, item, uncertain);
                             throw;
                         }
                     }
@@ -508,8 +537,9 @@ namespace Backup.Core
                 }
             }
             );
-            catalog.PublishVolumeMigration(plan, assignments);
-            RemoveRetired(id, true);
+            catalog.PublishVolumeMigration(plan, assignments, selectedDestinations);
+            if (!PreserveOtherCopies)
+                RemoveRetired(id, true);
         }
     }
 }

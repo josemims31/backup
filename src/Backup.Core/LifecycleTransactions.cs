@@ -100,6 +100,31 @@ namespace Backup.Core
                 ) > 0;
         }
 
+        internal bool HasOutstandingTransfer(long id, ISet<string> destinations)
+        {
+            if (destinations == null)
+                return HasOutstandingTransfer(id);
+            lock (gate)
+                return database.Query("SELECT DISTINCT p.destination_id FROM placements p WHERE p.archive_id=? AND (p.reserved>0 OR p.status IN " +
+                    "('writing','reconcile-required')) AND NOT EXISTS(SELECT 1 FROM replica_stages s WHERE s.shadow_group=p.group_id)", id)
+                    .Any(row => destinations.Contains((string)row[0]));
+        }
+
+        private void PreserveUnassignedCopies(long archiveId, IList<StoredCopy> copies, ISet<Tuple<string, string>> assigned, bool volume)
+        {
+            foreach (var copy in copies)
+            {
+                if (assigned.Contains(Tuple.Create(copy.Object.Name, copy.DestinationId)))
+                {
+                    database.Execute("DELETE FROM object_copies WHERE name=? AND destination_id=?", copy.Object.Name, copy.DestinationId);
+                    database.Execute("UPDATE placements SET stored=MAX(0,stored-?) WHERE archive_id=? AND group_id=? AND destination_id=?", copy.Object.Size,
+                        archiveId, copy.GroupId, copy.DestinationId);
+                }
+                else if (volume)
+                    database.Execute("UPDATE object_copies SET pool_idx=-1 WHERE name=? AND destination_id=? AND pool_idx<>-1", copy.Object.Name, copy.DestinationId);
+            }
+        }
+
         public void AdoptReplicaObject(ArchivePlan stage, ObjectRecord item)
         {
             Transaction(delegate

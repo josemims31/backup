@@ -516,11 +516,12 @@ namespace Backup.Core
             });
         }
 
-        public void PublishReplicaPlan(long archiveId, ArchivePlan desired)
+        public void PublishReplicaPlan(long archiveId, ArchivePlan desired, bool preserveOtherCopies = false)
         {
             Transaction(delegate
             {
-                if (HasOutstandingTransfer(archiveId))
+                var keep = new HashSet<string>(desired.Placements.Select(p => p.DestinationId));
+                if (HasOutstandingTransfer(archiveId, preserveOtherCopies ? keep : null))
                     throw new IOException("原备份仍有未完成的传输，暂不迁移。");
                 var objects = GetObjects(archiveId);
                 var copies = GetCopies(archiveId);
@@ -529,11 +530,16 @@ namespace Backup.Core
                     foreach (var item in objects)
                         if (!present.Contains(Tuple.Create(placement.DestinationId, item.Name)))
                             throw new IOException("新副本不完整，禁止移除旧副本。");
-                var keep = new HashSet<string>(desired.Placements.Select(p => p.DestinationId));
-                foreach (var copy in copies.Where(c => !keep.Contains(c.DestinationId)))
-                    database.Execute("INSERT OR IGNORE INTO retired_objects(name,destination_id,archive_id,size,group_id) VALUES(?,?,?,?,?)", copy.Object.Name, copy.DestinationId, archiveId, copy.Object.Size, copy.GroupId);
-                database.Execute("DELETE FROM object_copies WHERE name IN(SELECT name FROM objects WHERE archive_id=?)", archiveId);
-                database.Execute("UPDATE placements SET status='retired',stored=0,reserved=0 WHERE archive_id=?", archiveId);
+                if (preserveOtherCopies)
+                    PreserveUnassignedCopies(archiveId, copies, new HashSet<Tuple<string, string>>(copies.Where(c => keep.Contains(c.DestinationId))
+                        .Select(c => Tuple.Create(c.Object.Name, c.DestinationId))), false);
+                else
+                {
+                    foreach (var copy in copies.Where(c => !keep.Contains(c.DestinationId)))
+                        database.Execute("INSERT OR IGNORE INTO retired_objects(name,destination_id,archive_id,size,group_id) VALUES(?,?,?,?,?)", copy.Object.Name, copy.DestinationId, archiveId, copy.Object.Size, copy.GroupId);
+                    database.Execute("DELETE FROM object_copies WHERE name IN(SELECT name FROM objects WHERE archive_id=?)", archiveId);
+                    database.Execute("UPDATE placements SET status='retired',stored=0,reserved=0 WHERE archive_id=?", archiveId);
+                }
                 long total = objects.Sum(o => o.Size);
                 foreach (var placement in desired.Placements)
                 {
@@ -548,7 +554,7 @@ namespace Backup.Core
                         database.Execute("INSERT INTO object_copies(name,destination_id,group_id,state) VALUES(?,?,?,'present')", item.Name, placement.DestinationId, placement.GroupId);
                 }
 
-                foreach (var stage in GetReplicaStages(archiveId))
+                foreach (var stage in GetReplicaStages(archiveId).Where(stage => !preserveOtherCopies || keep.Contains(stage.DestinationId)))
                     DiscardReplicaStageUnsafe(stage.ShadowGroupId);
                 database.Execute("UPDATE archives SET target_copies=?,status='complete' WHERE id=?", desired.TargetCopies, archiveId);
                 return 0;

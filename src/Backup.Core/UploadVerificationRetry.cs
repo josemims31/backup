@@ -134,7 +134,7 @@ namespace Backup.Core
 
     internal static class UploadVerificationRetry
     {
-        internal static bool Check(IBackupDestination destination, ObjectRecord record, BackupControl control, Action<string> phase, out string detail, UploadRetryState state)
+        internal static bool Check(IBackupDestination destination, ObjectRecord record, BackupControl control, Action<string> phase, out string detail, UploadRetryState state, RepairUploadScope repairUploads)
         {
             string result = null;
             state.BackgroundPending = false;
@@ -154,7 +154,7 @@ namespace Backup.Core
                     {
                         if (cancellable != null)
                             cancellable.OperationCancellation = deadline.Token;
-                        bool confirmed = Probe(destination, record, control, phase, out result, state.UnownedConflict, deadline.Token);
+                        bool confirmed = Probe(destination, record, control, phase, out result, state.UnownedConflict, deadline.Token, repairUploads);
                         deadline.Token.ThrowIfCancellationRequested();
                         return confirmed;
                     }
@@ -198,7 +198,8 @@ namespace Backup.Core
             Action<string> phase,
             out string detail,
             bool rejectFinal = false,
-            CancellationToken cancellation = default(CancellationToken)
+            CancellationToken cancellation = default(CancellationToken),
+            RepairUploadScope repairUploads = null
         )
         {
             string observed = "未找到正式文件";
@@ -249,6 +250,8 @@ namespace Backup.Core
                     }
 
                     cancellation.ThrowIfCancellationRequested();
+                    if (repairUploads != null)
+                        repairUploads.RequireWritable(destination.Id);
                     recover.ResumeTemporary(record.Name, temporary);
                     if (phase != null)
                         phase("committing");
@@ -272,6 +275,8 @@ namespace Backup.Core
                         var temp = probe.StatTemporary(record.Name);
                         if (temp != null && temp.Exists && temp.Size == record.Size)
                         {
+                            if (repairUploads != null)
+                                repairUploads.RequireWritable(destination.Id);
                             if (phase != null)
                                 phase("committing");
                             destination.CommitTemporary(record.Name);
@@ -302,6 +307,11 @@ namespace Backup.Core
             }
             catch (Exception error)
             {
+                if (error is RepairUploadSkippedException)
+                    throw;
+                var skip = repairUploads == null ? null : repairUploads.BlockIfCapacityError(destination.Id, error);
+                if (skip != null)
+                    throw skip;
                 global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/UploadVerificationRetry.cs:Probe", error);
                 if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                     throw;

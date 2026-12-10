@@ -556,11 +556,20 @@ namespace Backup.Core
             }
         }
 
+        private static bool StorageQuotaExceeded(string message)
+        {
+            return !string.IsNullOrEmpty(message) &&
+                (message.IndexOf("storageQuotaExceeded", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("The user's Drive storage quota has been exceeded", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
         private static T OpenListResult<T>(OpenListReply<T> reply, int httpStatus = 0)
         {
             if (reply == null)
                 throw new IOException("OpenList 返回空回应（HTTP " + httpStatus + "，未取得有效 code/state）。");
             string detail = "OpenList HTTP " + httpStatus + "，code=" + reply.Code + "：" + (reply.Message ?? "请求未完成");
+            if (reply.Code == 507 || reply.Code != 200 && StorageQuotaExceeded(reply.Message))
+                throw new RepositoryCapacityException(detail);
             if (reply.Code == 401 || reply.Code == 403 || reply.Code == 402)
                 throw new OpenListAuthorizationException(
                     reply.Code == 402,

@@ -281,6 +281,8 @@ namespace Backup.Core
                 if (parent.IsFinishing && !produced && !catalog.HasCompleteArchiveManifest(archive.ArchiveId))
                     control.Stop();
                 control.Checkpoint();
+                if (registry.RepairUploads != null)
+                    registry.RepairUploads.RequireWritable(id);
                 adapter = registry.CreateTransfer(destinations[id]);
                 var cancellable = adapter as ICancellableBackupDestination;
                 if (cancellable != null)
@@ -290,6 +292,7 @@ namespace Backup.Core
                 var uploader = new RetryUploader(new[] { adapter }, RetryUploader.DefaultAttempts)
                 {
                     Transfers = scheduler,
+                    RepairUploads = registry.RepairUploads,
                     Control = control,
                     SourceBytes = SourceBytes,
                     InjectFailure = InjectFailure,
@@ -367,12 +370,24 @@ namespace Backup.Core
             }
             catch (Exception error)
             {
-                global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/StripedArchiveSession.cs:Work", error);
+                var skipped = error as RepairUploadSkippedException;
+                if (skipped == null)
+                    global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/StripedArchiveSession.cs:Work", error);
                 if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                     throw;
-                Interlocked.CompareExchange(ref job.Volume.Failure, error, null);
-                job.Volume.Failed[id] = error.Message;
-                catalog.MarkVolumeUploadFailed(archive, job.Place, job.Volume.Object, error.Message);
+                if (skipped != null && (catalog.HasUnresolvedOpenListUpload(id, job.Volume.Object.Name) ||
+                    !skipped.Rejected && (job.Retry.HasSent || catalog.UploadStages(id, job.Volume.Object.Name).Count > 0)))
+                {
+                    Interlocked.Exchange(ref job.Volume.AwaitingConfirmation, 1);
+                    catalog.MarkUploadConfirmationPending(archive.ArchiveId, job.Volume.Object.Name, id);
+                }
+                else
+                {
+                    Interlocked.CompareExchange(ref job.Volume.Failure, error, null);
+                    if (skipped == null)
+                        job.Volume.Failed[id] = error.Message;
+                    catalog.MarkVolumeUploadFailed(archive, job.Place, job.Volume.Object, error.Message);
+                }
                 job.Retry.Dispose();
             }
             finally

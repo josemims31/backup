@@ -174,13 +174,15 @@ namespace Backup.Core
             bool recoverOwnedTemporary = false,
             bool observeOnly = false,
             bool preserveMissing = false,
-            bool formalOnly = false
+            bool formalOnly = false,
+            Func<long, string, bool> included = null
         )
         {
             var result = new List<IntegrityFinding>();
             var readableRoots = new HashSet<string>();
             var definitions = catalog.LoadTopology().Destinations.ToDictionary(d => d.Id);
             var candidates = catalog.PendingVolumeTransfers().Where(p => (archiveIds == null || archiveIds.Contains(p.ArchiveId)) &&
+                (included == null || included(p.ArchiveId, p.Placement.DestinationId)) &&
                 (p.Phase != "checking" || !activeOperation && (p.AwaitingConfirmation || p.MetadataMatched || p.ConfirmationDamaged)) &&
                 (!activeOperation || p.AwaitingConfirmation))
                 .ToList();
@@ -363,6 +365,8 @@ namespace Backup.Core
                                     continue;
                                 // The completed owned temporary has the expected name and length.
                                 cancellation.ThrowIfCancellationRequested();
+                                if (adapters.RepairUploads != null)
+                                    adapters.RepairUploads.RequireWritable(target.Id);
                                 recoverable.ResumeTemporary(pending.Object.Name, temporary);
                                 pending.Phase = pending.Phase.StartsWith("repair-", StringComparison.Ordinal) ? "repair-committing" : "committing";
                                 catalog.VolumePhase(pending.Object.Name, target.Id, "pending-" + pending.Phase);
@@ -469,6 +473,15 @@ namespace Backup.Core
                     cancellation.ThrowIfCancellationRequested();
                     if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is NotSupportedException))
                         throw;
+                    var skipped = error as RepairUploadSkippedException;
+                    if (skipped == null && adapters.RepairUploads != null)
+                        skipped = adapters.RepairUploads.BlockIfCapacityError(finding.Destination, error);
+                    if (skipped != null)
+                    {
+                        finding.Detail = skipped.Message;
+                        result.Add(finding);
+                        continue;
+                    }
                     bool released = false;
                     if (unstarted && ObjectStorageLayout.IsMissingPath(error))
                         try

@@ -13,8 +13,10 @@ namespace Backup.Desktop
         public int Folders, Entries, ExternalFiles, ManagedUnregistered, RegistrationAnomalies;
         public List<string> TaskIds;
         internal HashSet<string> ArchiveTasks;
+        internal IntegritySelection Selection;
         internal HashSet<long> ObsoleteIds = new HashSet<long>();
         internal readonly List<string> UnresolvedTaskPolicies = new List<string>();
+        internal readonly HashSet<string> UnavailableRepositories = new HashSet<string>(StringComparer.Ordinal);
         internal Dictionary<string, List<string>> Directories = new Dictionary<string, List<string>>();
         internal string TaskScope, Topology;
         internal long CatalogStamp, InventoryStamp, RecoveryRevision;
@@ -270,7 +272,7 @@ namespace Backup.Desktop
                 cached.Error);
         }
 
-        public AllBackupCheckResult CheckAllBackups(Action<string> report = null, IList<string> taskIds = null, bool formalOnly = false)
+        public AllBackupCheckResult CheckAllBackups(Action<string> report = null, IList<string> taskIds = null, bool formalOnly = false, WorkspaceDefinition workspace = null)
         {
             using (BeginMaintenanceSearch())
             {
@@ -278,7 +280,7 @@ namespace Backup.Desktop
                 var inventory = search.SearchInventory;
                 try
                 {
-                    return CheckAllBackupsCore(report, taskIds, formalOnly);
+                    return CheckAllBackupsCore(report, taskIds, formalOnly, workspace);
                 }
                 finally
                 {
@@ -287,7 +289,7 @@ namespace Backup.Desktop
             }
         }
 
-        private AllBackupCheckResult CheckAllBackupsCore(Action<string> report, IList<string> taskIds, bool formalOnly)
+        private AllBackupCheckResult CheckAllBackupsCore(Action<string> report, IList<string> taskIds, bool formalOnly, WorkspaceDefinition workspace)
         {
             var requested = taskIds == null ? null : new HashSet<string>(taskIds);
             Catalog.UnregisterAbandonedArchiveOutputs(requested, ActiveBackup == null ? null : new HashSet<long>(ActiveBackup.ArchiveIds));
@@ -306,36 +308,19 @@ namespace Backup.Desktop
             OperationCancellation.ThrowIfCancellationRequested();
             var archiveTasks = IntegrityTaskIds(taskIds);
             var topology = Catalog.LoadTopology();
+            var selection = result.Selection = SelectIntegrityBackups(topology, requested, workspace);
             var deferred = Catalog.DeferredVersionMetadataIds();
-            var archives = Catalog.ListArchives(true).Where(archive => !deferred.Contains(archive.ArchiveId) && !new[] { "writing", "cleaned", "failed", "damaged" }.Contains(archive.Status) &&
-                (archiveTasks == null ||
-                archiveTasks.Contains(archive.TaskId)))
+            var archives = Catalog.ListArchives(true).Where(archive => selection.Includes(archive.ArchiveId) && !deferred.Contains(archive.ArchiveId) &&
+                !new[] { "writing", "cleaned", "failed", "damaged" }.Contains(archive.Status))
                 .ToList();
             result.ObsoleteIds.UnionWith(Catalog.ObsoleteOwnedArchiveIds(archiveTasks));
-            var interrupted = Catalog.InterruptedArchives(archiveTasks);
-            var knownCopies = taskIds == null ? null : Catalog.GetIntegrityCopies(archives.Select(archive => archive.ArchiveId))
-                .SelectMany(copies => copies).ToLookup(copy => copy.DestinationId);
-            var members = taskIds == null 
-                ? null 
-                : new HashSet<string>(knownCopies.Select(copies => copies.Key)
-                    .Concat(interrupted.SelectMany(archive => Catalog.InterruptedCheckCopies(archive.ArchiveId)).Select(copy => copy.DestinationId)));
-            var temporaryDestinations = new HashSet<string>(Catalog.PendingUploadStages().Where(item => Catalog.CanInspectUploadTemporaries(item.ArchiveId) &&
-                (archiveTasks == null ||
-                archiveTasks.Contains(Catalog.GetArchive(item.ArchiveId)
-                .TaskId)))
-                .Select(item => item.DestinationId));
-            if (members != null)
-                members.UnionWith(temporaryDestinations);
-            if (members != null)
-                foreach (var task in WorkspaceMigration.Load(Catalog).Tasks.Where(task => taskIds.Contains(task.Id)))
-                    foreach (string root in task.TargetIds.Where(root => topology.Groups.Any(group => group.Id == root)))
-                        members.UnionWith(topology.ResolveDestinations(root, false));
+            var registered = Catalog.GetIntegrityCopies(archives.Select(archive => archive.ArchiveId));
+            var knownCopies = registered.SelectMany(group => group.Where(copy => selection.Includes(group.Key, copy.DestinationId))).ToLookup(copy => copy.DestinationId);
             var snapshots = new Dictionary<string, Dictionary<string, WarehouseDirectoryRead>>();
             string stamp = DateTime.UtcNow.ToString("o");
             var resultsGate = new object();
             var reportsGate = new object();
-            var destinations = topology.Destinations.Where(d => (members == null || members.Contains(d.Id)) && (!d.Retired || Catalog.GetWarehouseObjects(d.Id).Count > 0 || temporaryDestinations.Contains(d.Id)))
-                .ToList();
+            var destinations = topology.Destinations.Where(d => selection.Repositories.Contains(d.Id)).ToList();
             try
             {
                 Parallel.ForEach(
@@ -351,7 +336,7 @@ namespace Backup.Desktop
                     lock (resultsGate)
                         snapshots[d.Id] = folders;
                     var queue = new Stack<Tuple<string, int>>();
-                    if (knownCopies != null && knownCopies.Contains(d.Id))
+                    if (knownCopies.Contains(d.Id))
                     {
                         var locations = Catalog.ObjectStorageDirectories(d.Id);
                         foreach (string folder in knownCopies[d.Id].Select(copy =>
@@ -459,11 +444,10 @@ namespace Backup.Desktop
                 );
             if (report != null)
                 report("正在核对待确认上传");
-            result.Findings.AddRange(CheckPendingUploads(archiveTasks, false, result.ObsoleteIds, true, formalOnly));
+            result.Findings.AddRange(CheckPendingUploads(archiveTasks, false, result.ObsoleteIds, true, formalOnly, selection));
             var engine = new GroupedBackupEngine(Catalog, adapters, Path.Combine(BaseDirectory, "7za.dll"));
             var definitions = topology.Destinations.ToDictionary(d => d.Id);
             var compared = archives.Where(item => !result.ObsoleteIds.Contains(item.ArchiveId)).ToList();
-            var registered = Catalog.GetIntegrityCopies(compared.Select(archive => archive.ArchiveId));
             var observations = new List<IntegrityObservation>();
             for (int index = 0; index < compared.Count; index++)
             {
@@ -473,28 +457,29 @@ namespace Backup.Desktop
                 var archive = compared[index];
                 if (report != null)
                     report("正在比对文件列表：" + archive.ArchiveName + " · " + (index + 1) + " / " + compared.Count);
-                result.Findings.AddRange(engine.CheckIntegrity(archive.ArchiveId, registered[archive.ArchiveId], definitions, OperationCancellation, observations.Add));
+                result.Findings.AddRange(engine.CheckIntegrity(archive.ArchiveId, registered[archive.ArchiveId].Where(copy => selection.Includes(archive.ArchiveId, copy.DestinationId)),
+                    definitions, OperationCancellation, observations.Add));
                 // Commit small batches so other local database readers can proceed.
                 if (index % 32 == 31 || index == compared.Count - 1)
                 {
-                    Catalog.RecordIntegrityBatch(observations, OperationCancellation);
+                    Catalog.RecordIntegrityBatch(observations, OperationCancellation, selectedCopiesOnly: true);
                     observations.Clear();
                 }
             }
 
-            result.Findings.AddRange(CheckInterruptedBackups(adapters, archiveTasks, report));
+            result.Findings.AddRange(CheckInterruptedBackups(adapters, archiveTasks, report, selection: selection));
             if (!formalOnly)
-                result.Findings.AddRange(CheckOwnedTemporaryFiles(adapters, archiveTasks, result.ObsoleteIds));
+                result.Findings.AddRange(CheckOwnedTemporaryFiles(adapters, archiveTasks, result.ObsoleteIds, selection));
             if (report != null)
                 report("正在汇总完整性检查结果");
             CompleteIntegrityReview(result, snapshots, topology, false);
             if (taskIds == null && result.Errors.Count == 0 &&
                 !result.Findings.Any(f => f.Status.StartsWith("unavailable", StringComparison.Ordinal) || f.Status == "confirmation-pending"))
-                foreach (var destination in topology.Destinations)
+                foreach (var destination in destinations)
                     Catalog.AcceptInspectedStorageGrowth(destination.Id, result.Findings);
             // Check only recorded objects against the directory inventory. Version
             // contents and unreferenced-package collection belong to repair/compaction.
-            ReviewLatestTaskTargets(result, topology);
+            ReviewLatestTaskTargets(result, topology, workspace);
             result.CatalogStamp = Catalog.DataChangeStamp;
             result.RecoveryRevision = Catalog.RecoveryRevision;
             return result;
@@ -513,11 +498,12 @@ namespace Backup.Desktop
             var report = OperationReporter("", true);
             historySummaryActive = false;
             deferIntegrityPresentation = true;
+            var workspace = Workspace;
             try
             {
                 return await Task.Run(() =>
                 {
-                    var result = Backend.CheckAllBackups(report, taskIds);
+                    var result = Backend.CheckAllBackups(report, taskIds, workspace: workspace);
                     if (summarize)
                     {
                         var summary = ReadIntegritySummary(taskIds, result);
@@ -537,7 +523,6 @@ namespace Backup.Desktop
         {
             if (busy)
                 throw new InvalidOperationException("当前任务尚未结束。");
-            await EnsureTaskFileListsAsync(taskIds, sourceReadGeneration);
             if (disposed || closeAfterWork)
                 return new List<IntegrityFinding>();
             SetBusy(true, false, "正在检查全部备份完整性…");

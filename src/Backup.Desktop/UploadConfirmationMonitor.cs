@@ -48,7 +48,8 @@ namespace Backup.Desktop
                     }
         }
 
-        private IList<IntegrityFinding> CheckPendingUploads(ISet<string> tasks = null, bool recoverOwnedTemporary = false, ISet<long> excluded = null, bool observeOnly = false, bool formalOnly = false)
+        private IList<IntegrityFinding> CheckPendingUploads(ISet<string> tasks = null, bool recoverOwnedTemporary = false, ISet<long> excluded = null, bool observeOnly = false,
+            bool formalOnly = false, IntegritySelection selection = null)
         {
             ISet<long> ids = tasks == null ? null : new HashSet<long>(tasks.SelectMany(id => Catalog.ArchiveIdsForTask(id)));
             if (excluded != null && excluded.Count > 0)
@@ -58,7 +59,9 @@ namespace Backup.Desktop
                 ids.ExceptWith(excluded);
             }
 
-            Func<CancellationToken, IList<IntegrityFinding>> check = token => new PendingUploadConfirmation(Catalog, Adapters()).Check(ids, token, ReportUploadConfirmation, false, recoverOwnedTemporary, observeOnly, false, formalOnly);
+            Func<long, string, bool> included = selection == null ? null : (Func<long, string, bool>)selection.Includes;
+            Func<CancellationToken, IList<IntegrityFinding>> check = token => new PendingUploadConfirmation(Catalog, Adapters())
+                .Check(ids, token, ReportUploadConfirmation, false, recoverOwnedTemporary, observeOnly, false, formalOnly, included);
             return ActiveBackup == null ? check(OperationCancellation) : ActiveBackup.Transfer(check);
         }
 

@@ -41,7 +41,7 @@ namespace Backup.Core
             RecordIntegrityBatch(new[] { new IntegrityObservation { ArchiveId = id, GroupId = groupId, Findings = findings } }, CancellationToken.None);
         }
 
-        public void RecordIntegrityBatch(IList<IntegrityObservation> observations, CancellationToken cancellation)
+        public void RecordIntegrityBatch(IList<IntegrityObservation> observations, CancellationToken cancellation, bool selectedCopiesOnly = false)
         {
             if (observations.Count == 0)
                 return;
@@ -50,14 +50,14 @@ namespace Backup.Core
                 foreach (var archive in observations.GroupBy(item => item.ArchiveId))
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    RecordArchiveIntegrity(archive.Key, archive);
+                    RecordArchiveIntegrity(archive.Key, archive, selectedCopiesOnly);
                 }
                 cancellation.ThrowIfCancellationRequested();
                 return 0;
             });
         }
 
-        private void RecordArchiveIntegrity(long id, IEnumerable<IntegrityObservation> observations)
+        private void RecordArchiveIntegrity(long id, IEnumerable<IntegrityObservation> observations, bool selectedCopiesOnly)
         {
             var archive = database.Query("SELECT task_id,status,target_copies,EXISTS(SELECT 1 FROM archive_pools p WHERE p.archive_id=a.id) FROM archives a WHERE id=?", id).Single();
             RepositoryStatusChanged(CatalogChange.Archives, (string)archive[0]);
@@ -65,7 +65,7 @@ namespace Backup.Core
             var copies = database.Query("SELECT c.destination_id,c.name,c.group_id,c.state FROM objects o JOIN object_copies c ON c.name=o.name " +
                 "WHERE o.archive_id=? AND c.state<>'deleted'", id).ToDictionary(row => (string)row[0] + "\0" + (string)row[1], StringComparer.Ordinal);
             foreach (var observation in observations)
-                RecordIntegrityGroup(id, volume, copies, observation);
+                RecordIntegrityGroup(id, volume, copies, observation, selectedCopiesOnly);
 
             string previous = (string)archive[1];
             if (previous != "complete" && previous != "repair-required" && previous != "redundancy-shortfall")
@@ -92,11 +92,11 @@ namespace Backup.Core
                 database.Execute("UPDATE archives SET status=? WHERE id=?", status, id);
         }
 
-        private void RecordIntegrityGroup(long id, bool volume, IDictionary<string, object[]> copies, IntegrityObservation observation)
+        private void RecordIntegrityGroup(long id, bool volume, IDictionary<string, object[]> copies, IntegrityObservation observation, bool selectedCopiesOnly)
         {
             string group = observation.GroupId;
             var findings = observation.Findings;
-            if (!volume && Scalar("SELECT count(*) FROM object_copies c JOIN objects o ON o.name=c.name JOIN placements p ON p.archive_id=o.archive_id " +
+            if (!volume && !selectedCopiesOnly && Scalar("SELECT count(*) FROM object_copies c JOIN objects o ON o.name=c.name JOIN placements p ON p.archive_id=o.archive_id " +
                 "AND p.group_id=c.group_id AND p.destination_id=c.destination_id WHERE o.archive_id=? AND c.group_id=? AND c.state<>'deleted'", id, group) != findings.Count)
                 throw new InvalidOperationException("Incomplete integrity observation.");
             RepositoryDestinationsChanged(findings.Select(finding => finding.Destination));

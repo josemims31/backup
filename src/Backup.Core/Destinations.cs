@@ -188,6 +188,7 @@ namespace Backup.Core
         public Action<TransferProgress> Progress;
         internal bool SingleVerificationAttempt, DeferVerificationRetry, ReportUploadStages;
         internal UploadRetryState RetryState;
+        internal RepairUploadScope RepairUploads;
         public RetryUploader(IList<IBackupDestination> destinations, int attempts)
         {
             if (destinations.Count == 0 || attempts < 1)
@@ -231,6 +232,9 @@ namespace Backup.Core
                 }
                 catch (IOException error)
                 {
+                    var skip = RepairUploads == null ? null : RepairUploads.BlockIfCapacityError(destination.Id, error);
+                    if (skip != null)
+                        throw skip;
                     lastError = error;
                 }
                 catch (UnauthorizedAccessException error)
@@ -309,10 +313,14 @@ namespace Backup.Core
                     {
                         if (Control != null)
                             Control.Checkpoint();
+                        if (RepairUploads != null)
+                            RepairUploads.RequireWritable(destination.Id);
                         if (state.Checking)
                         {
                             if (!DeferVerificationRetry)
                                 UploadVerificationRetry.Wait(Control, state.CheckDelay);
+                            if (RepairUploads != null)
+                                RepairUploads.RequireWritable(destination.Id);
                             string detail;
                             bool confirmed;
                             var live = destination as IBackgroundUploadProgress;
@@ -321,7 +329,7 @@ namespace Backup.Core
                             try
                             {
                                 ReportUploadStage(destination, record, state, "checking-upload-result");
-                                confirmed = UploadVerificationRetry.Check(destination, record, Control, PhaseChanged, out detail, state);
+                                confirmed = UploadVerificationRetry.Check(destination, record, Control, PhaseChanged, out detail, state, RepairUploads);
                             }
                             finally
                             {
@@ -408,6 +416,8 @@ namespace Backup.Core
                                 throw new UploadRetriesExhaustedException(state.Error);
                             }
 
+                            if (RepairUploads != null)
+                                RepairUploads.RequireWritable(destination.Id);
                             state.Retries++;
                             state.Checks = 0;
                             state.Checking = false;
@@ -422,6 +432,7 @@ namespace Backup.Core
                         {
                             SingleVerificationAttempt = true,
                             Control = Control,
+                            RepairUploads = RepairUploads,
                             SourceBytes = SourceBytes,
                             PhaseChanged = phase =>
                             {
@@ -443,6 +454,8 @@ namespace Backup.Core
                         {
                             Action prepare = () =>
                             {
+                                if (RepairUploads != null)
+                                    RepairUploads.RequireWritable(destination.Id);
                                 var managed = destination as IManagedBackupDestination;
                                 if (managed != null)
                                 {
@@ -494,8 +507,11 @@ namespace Backup.Core
                         }
                         catch (Exception error)
                         {
-                            if (error is OpenListAuthorizationException)
+                            if (error is OpenListAuthorizationException || error is RepairUploadSkippedException)
                                 throw;
+                            var skip = RepairUploads == null ? null : RepairUploads.BlockIfCapacityError(destination.Id, error);
+                            if (skip != null)
+                                throw skip;
                             if (!(error is IOException) && !(error is UnauthorizedAccessException))
                                 throw;
                             state.Error = error;
@@ -544,6 +560,12 @@ namespace Backup.Core
                         }
                     }
                 }
+                catch (RepairUploadSkippedException)
+                {
+                    if (Progress != null)
+                        Progress(new TransferProgress { DestinationId = destination.Id, ObjectName = record.Name, State = "upload-cancelled" });
+                    throw;
+                }
                 finally
                 {
                     if (owns)
@@ -591,6 +613,8 @@ namespace Backup.Core
                     {
                         if (Control != null)
                             Control.Checkpoint(false);
+                        if (RepairUploads != null)
+                            RepairUploads.RequireWritable(destination.Id);
                         var sized = destination as IKnownLengthUploadDestination;
                         if (Progress != null)
                             Progress(new TransferProgress { DestinationId = destination.Id, ObjectName = name, Attempt = attempt, Size = count, State = "opening-upload" });
@@ -655,6 +679,12 @@ namespace Backup.Core
                     }
                     catch (Exception e)
                     {
+                        var skipped = e as RepairUploadSkippedException;
+                        if (skipped != null)
+                        {
+                            item.Result = skipped.Rejected ? "rejected-capacity" : "skipped-capacity";
+                            throw;
+                        }
                         global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/Destinations.cs:UploadAttempt", e);
                         if (io != null && io.PauseInterrupted)
                         {
@@ -692,6 +722,12 @@ namespace Backup.Core
 
                         if (Control != null && Control.IsStopping)
                             Control.Checkpoint(false);
+                        var skip = RepairUploads == null ? null : RepairUploads.BlockIfCapacityError(destination.Id, e);
+                        if (skip != null)
+                        {
+                            item.Result = "rejected-capacity";
+                            throw skip;
+                        }
                         if (e is OpenListAuthorizationException || !(e is IOException) && !(e is UnauthorizedAccessException))
                             throw;
                         item.Result = "pending-confirmation";

@@ -50,11 +50,17 @@ namespace Backup.Desktop
 
             var inventory = new HashSet<long>(Catalog.ListArchives(true).Where(archive => archive.TaskId == "__catalog__").Select(archive => archive.ArchiveId));
             var destinations = new HashSet<string>(targets.SelectMany(root => topology.ResolveDestinations(root)));
+            var searchContext = maintenanceSearch.Value;
+            var repairUploads = searchContext == null ? null : searchContext.RepairUploads;
+            if (repairUploads != null && destinations.Count > 0 && destinations.All(repairUploads.IsBlocked))
+                throw new IOException("数据库备份目标本轮均因容量不足而跳过，上一份完整快照已保留。");
             var status = describeStages && report != null ? new CatalogSnapshotProgress(topology, report) : null;
             // This is a local check of a previously rejected token, not another
             // login or remote probe. Do not reserve a doomed catalog upload.
             foreach (var destination in topology.Destinations.Where(item => destinations.Contains(item.Id) && item.Protocol == "webdav"))
             {
+                if (repairUploads != null && repairUploads.IsBlocked(destination.Id))
+                    continue;
                 var options = LoadConnection(destination.Id);
                 LoadSharedOpenListAuthorization(destination.Location, options);
                 if (OpenListFallbackActive(destination.Location, options.Username))
@@ -222,9 +228,10 @@ namespace Backup.Desktop
             bool uploadResultsChecked
         )
         {
+            var selection = maintenanceSearch.Value.RepairSelection;
             ReconcileDatabaseBackupRegistrations(taskIds, report);
             if (inspectInterrupted && !uploadResultsChecked)
-                QueuePendingUploadDamage(workspace, CheckPendingUploads(taskIds, true, null, false, true));
+                QueuePendingUploadDamage(workspace, CheckPendingUploads(taskIds, true, null, false, true, selection));
             else if (!inspectInterrupted)
             {
                 var knownUploads = new HashSet<long>(Catalog.PendingVolumeTransfers().Where(item => (item.MetadataMatched || item.ConfirmationDamaged ||
@@ -250,13 +257,24 @@ namespace Backup.Desktop
             }
 
             LastRepairSources = new List<SourceItem>();
-            var errors = RepairInterruptedBackups(taskIds, report, inspectInterrupted).ToList();
-            errors.AddRange(RepairOwnedTemporaryFiles(taskIds, inspectInterrupted));
-            QueueKnownRepairs(workspace, taskIds);
-            var awaiting = AwaitingUploadArchiveIds();
+            var errors = RepairInterruptedBackups(taskIds, report, inspectInterrupted, selection).ToList();
+            errors.AddRange(RepairOwnedTemporaryFiles(taskIds, inspectInterrupted, selection));
+            if (selection == null || repairArchiveIds == null)
+                QueueKnownRepairs(workspace, taskIds);
+            else
+            {
+                var queue = PendingRepairs();
+                var queued = new HashSet<long>(queue.Select(item => item.ArchiveId));
+                foreach (long id in repairArchiveIds.Where(selection.Includes))
+                    if (queued.Add(id))
+                        queue.Add(new ConfirmedRepair { ArchiveId = id, TaskId = Catalog.GetArchive(id).TaskId });
+                SaveRepairQueue(queue);
+            }
+            var awaiting = AwaitingUploadArchiveIds(selection);
             errors.AddRange(RepackRequestedRepairs(
                 workspace,
-                PendingRepairs().Where(item => !awaiting.Contains(item.ArchiveId) && (repairArchiveIds == null || repairArchiveIds.Contains(item.ArchiveId))).ToList(),
+                PendingRepairs().Where(item => !awaiting.Contains(item.ArchiveId) && (selection == null || selection.Includes(item.ArchiveId)) &&
+                    (repairArchiveIds == null || repairArchiveIds.Contains(item.ArchiveId))).ToList(),
                 taskIds,
                 report,
                 progress,
@@ -266,7 +284,8 @@ namespace Backup.Desktop
             ));
             if (inspectInterrupted)
             {
-                int pending = Catalog.PendingVolumeTransfers().Count(item => item.AwaitingConfirmation && (taskIds == null || taskIds.Contains(Catalog.GetArchive(item.ArchiveId).TaskId)));
+                int pending = Catalog.PendingVolumeTransfers().Count(item => item.AwaitingConfirmation && (selection == null || selection.Includes(item.ArchiveId, item.Placement.DestinationId)) &&
+                    (taskIds == null || taskIds.Contains(Catalog.GetArchive(item.ArchiveId).TaskId)));
                 if (pending > 0 && !errors.Any(message => message.Contains("尚无法核对上传结果") || message.Contains("上传结果仍未核对")))
                     errors.Add(pending + " 个分卷暂时无法核对，请检查仓库连接后重新运行完整性检查。");
             }

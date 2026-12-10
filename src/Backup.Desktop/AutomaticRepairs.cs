@@ -8,10 +8,10 @@ namespace Backup.Desktop
 {
     public sealed partial class DesktopBackend
     {
-        private ISet<long> AwaitingUploadArchiveIds()
+        private ISet<long> AwaitingUploadArchiveIds(IntegritySelection selection = null)
         {
-            return new HashSet<long>(Catalog.PendingVolumeTransfers().Where(item => item.AwaitingConfirmation || !item.ConfirmationDamaged && !item.MetadataMatched && !item.Phase.StartsWith("repair-", StringComparison.Ordinal) &&
-                item.Phase != "checking")
+            return new HashSet<long>(Catalog.PendingVolumeTransfers().Where(item => (selection == null || selection.Includes(item.ArchiveId, item.Placement.DestinationId)) &&
+                (item.AwaitingConfirmation || !item.ConfirmationDamaged && !item.MetadataMatched && !item.Phase.StartsWith("repair-", StringComparison.Ordinal) && item.Phase != "checking"))
                 .Select(item => item.ArchiveId));
         }
 
@@ -134,7 +134,6 @@ namespace Backup.Desktop
         {
             if (busy)
                 throw new InvalidOperationException("当前任务尚未结束。");
-            await EnsureTaskFileListsAsync(taskIds, sourceReadGeneration);
             if (disposed || closeAfterWork)
                 return new List<string>();
             Backend.BeginBackup();
@@ -151,17 +150,14 @@ namespace Backup.Desktop
                 SetHistoryCheckText("检查已完成，正在修复计划关联任务…", OperationState.Running);
                 var repair = await RunIntegrityRepairWorkAsync(() =>
                 {
-                    int before = Backend.KnownRepairArchives(Workspace, scope).Count;
+                    int before = result.Findings.Where(item => item.RequiresManualRepairConfirmation && item.ArchiveId > 0).Select(item => item.ArchiveId).Distinct().Count();
                     var repairErrors = Backend.RepairCheckedBackups(Workspace, scope, report).ToList();
-                    foreach (var archive in Backend.KnownRepairArchives(Workspace, scope))
-                        if (!repairErrors.Any(error => error.StartsWith("#" + archive.ArchiveId.ToString("D8"))))
-                            repairErrors.Add("#" + archive.ArchiveId.ToString("D8") + "：仍有异常副本，保留待重试。");
                     return Tuple.Create(repairErrors, before, ReadIntegritySummary(taskIds, Backend.LastIntegrityReview));
                 });
                 var errors = repair.Item1;
                 Backend.ActiveBackup.Checkpoint(false);
                 operationGeneration++;
-                string summary = errors.Count == 0 ? "检查完成：已自动修复 " + repair.Item2 + " 个异常备份包。" : "操作未完成：检查与自动修复结束，以下项目待重试：\n" + string.Join("\n", errors);
+                string summary = errors.Count == 0 ? "检查与自动修复完成。检查发现 " + repair.Item2 + " 个待处理备份包。" : "操作未完成：检查与自动修复结束，以下项目待重试：\n" + string.Join("\n", errors);
                 ApplyCommittedChanges();
                 var review = Backend.LastIntegrityReview;
                 PublishHistoryCheckSummary(taskIds, review == null ? result.Errors.Count : review.Errors.Count, errors.Count, repair.Item3.Item1, repair.Item3.Item2);

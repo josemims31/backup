@@ -205,6 +205,7 @@ namespace Backup.Desktop
                 UploadJournal = Catalog,
                 Bandwidth = Bandwidth,
                 Transfers = Transfers,
+                RepairUploads = maintenance == null ? null : maintenance.RepairUploads,
                 Memory = TransferMemory,
                 Cancellation = downloadCancellation.Value ?? (ActiveBackup == null ? OperationCancellation : ActiveBackup.Token)
             };

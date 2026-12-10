@@ -512,6 +512,9 @@ namespace Backup.Core
 
         private static IOException Failure(Exception error)
         {
+            var capacity = CapacityFailure(error);
+            if (capacity != null)
+                return capacity;
             var closed = error as SshConnectionException;
             return new IOException(
                 error is SshAuthenticationException 
@@ -529,6 +532,19 @@ namespace Backup.Core
                 error.Message,
                 error
             );
+        }
+
+        private static RepositoryCapacityException CapacityFailure(Exception error)
+        {
+            var reply = error as SftpException;
+            if (reply == null)
+                return null;
+            int code = (int)reply.StatusCode;
+            if (code == 14 || code == 15 || code == 4 &&
+                (string.Equals(reply.Message, "No space left on device", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(reply.Message, "Disk quota exceeded", StringComparison.OrdinalIgnoreCase)))
+                return new RepositoryCapacityException("SFTP 仓库返回容量不足（状态 " + code + "）。" + reply.Message, error);
+            return null;
         }
 
         private Session Borrow()
@@ -837,7 +853,7 @@ namespace Backup.Core
                             RememberFailure(error);
                     },
                         ioToken: cancellation
-                    ),
+                    ) { ClassifyFailure = CapacityFailure },
                         Bandwidth,
                         true,
                         cancellation

@@ -34,6 +34,9 @@ namespace Backup.Desktop
             private readonly object readGate = new object();
             private readonly Dictionary<Tuple<string, string>, DirectoryRead> directoryReads = new Dictionary<Tuple<string, string>, DirectoryRead>();
             internal readonly RestoreSearchScope Search = new RestoreSearchScope();
+            internal RepairUploadScope RepairUploads;
+            internal IntegritySelection RepairSelection;
+            internal ISet<Tuple<string, string>> ObservedRepairCopies;
             internal Func<DestinationDefinition, IDictionary<string, IList<StorageEntry>>> SearchInventory;
             private readonly ConcurrentDictionary<string, Lazy<InventorySnapshot>> inventories = new ConcurrentDictionary<string, Lazy<InventorySnapshot>>(StringComparer.Ordinal);
             internal IDictionary<string, IList<StorageEntry>> Inventory(DestinationDefinition destination, Func<IDictionary<string, IList<StorageEntry>>> read)

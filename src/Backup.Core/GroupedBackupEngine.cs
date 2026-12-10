@@ -14,6 +14,7 @@ namespace Backup.Core
         public bool ReportUploadStages;
         public TransferBandwidth Bandwidth;
         public TransferScheduler Transfers = TransferScheduler.Shared;
+        public RepairUploadScope RepairUploads;
         public MemoryBudget Memory;
         public System.Threading.CancellationToken Cancellation;
         public Func<DestinationDefinition, IBackupDestination> FallbackFactory;
@@ -151,11 +152,14 @@ namespace Backup.Core
             {
                 try
                 {
+                    if (registry.RepairUploads != null)
+                        registry.RepairUploads.RequireWritable(place.DestinationId);
                     var adapter = registry.Create(definitions[place.DestinationId]);
                     owned.Add(adapter);
                     var uploader = new RetryUploader(new[] { adapter }, attempts)
                     {
-                        Transfers = registry.Transfers
+                        Transfers = registry.Transfers,
+                        RepairUploads = registry.RepairUploads
                     };
                     uploader.SourceBytes = delegate
                     {
@@ -176,7 +180,8 @@ namespace Backup.Core
                 }
                 catch (Exception e)
                 {
-                    global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/GroupedBackupEngine.cs:GroupedArchiveSession", e);
+                    if (!(e is RepairUploadSkippedException))
+                        global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/GroupedBackupEngine.cs:GroupedArchiveSession", e);
                     catalog.FailPlacement(plan, place, e.Message);
                 }
             }
@@ -211,10 +216,15 @@ namespace Backup.Core
                 }
                 catch (Exception e)
                 {
-                    global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/GroupedBackupEngine.cs:Upload", e);
+                    if (!(e is RepairUploadSkippedException))
+                        global::Backup.Core.RuntimeDiagnostics.Record("Backup.Core/GroupedBackupEngine.cs:Upload", e);
                     if (!(e is IOException) && !(e is UnauthorizedAccessException))
                         throw;
-                    catalog.FailPlacement(Plan, place, e.Message, e is TransferReconciliationRequiredException);
+                    var skipped = e as RepairUploadSkippedException;
+                    bool pending = e is TransferReconciliationRequiredException || skipped != null &&
+                        (catalog.HasUnresolvedOpenListUpload(place.DestinationId, name) ||
+                        !skipped.Rejected && catalog.UploadStages(place.DestinationId, name).Count > 0);
+                    catalog.FailPlacement(Plan, place, e.Message, pending);
                 }
                 finally
                 {

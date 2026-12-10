@@ -233,6 +233,8 @@ namespace Backup.Core
 
                     if (state == "succeeded")
                         return;
+                    if (state == "failed" && StorageQuotaExceeded(task.Error))
+                        throw new RepositoryCapacityException(task.Error);
                     if (state == "failed" || state == "canceled" || state == "not-found")
                         throw new IOException(string.IsNullOrEmpty(task.Error) ? "OpenList 后台上传失败或取消，进入三次核对。" : task.Error);
                     // Keep the existing upload lane while the server owns this

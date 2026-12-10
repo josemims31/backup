@@ -79,13 +79,20 @@ namespace Backup.Desktop
             StorageTopology topology, bool checkTaskTargets = true, IDictionary<string, IList<StoredArchiveObject>> registeredObjects = null)
         {
             review.ArchiveTasks = IntegrityTaskIds(review.TaskIds);
+            var selection = review.Selection;
+            review.ObsoleteIds.IntersectWith(selection.Owners.Keys);
+            foreach (var definition in topology.Destinations.Where(item => selection.Repositories.Contains(item.Id)))
+            {
+                Dictionary<string, WarehouseDirectoryRead> folders;
+                if (!snapshots.TryGetValue(definition.Id, out folders) || !folders.ContainsKey(InventoryMetadataDestination.FolderKey(definition.Location,
+                    RepositoryModules.IsFileSystem(definition.Protocol))) || folders.Values.Any(read => read.Entries == null))
+                    review.UnavailableRepositories.Add(definition.Id);
+            }
             review.Directories = snapshots.ToDictionary(pair => pair.Key, pair => pair.Value.Values.Select(value => value.Record.Folder).Distinct().ToList());
             var archives = Catalog.ListArchives(true).Where(item => !string.IsNullOrEmpty(item.ArchiveName)).ToDictionary(item => item.ArchiveName, StringComparer.OrdinalIgnoreCase);
             var indexed = new ReviewFindingIndex(review.Findings);
-            var byId = archives.Values.ToDictionary(item => item.ArchiveId);
             var deferred = Catalog.DeferredVersionMetadataIds();
-            Func<long, bool> owns = id => !deferred.Contains(id) &&
-                (review.ArchiveTasks == null || review.ArchiveTasks.Contains(byId.ContainsKey(id) ? byId[id].TaskId : Catalog.GetArchive(id).TaskId));
+            Func<long, bool> owns = id => !deferred.Contains(id) && selection.Includes(id);
             var objects = new Dictionary<long, Dictionary<string, ObjectRecord>>();
             var stageNames = new HashSet<string>(Catalog.PendingUploadStages().SelectMany(stage => Catalog.UploadStages(stage.DestinationId, stage.Name).Select(name => stage.DestinationId + "\0" + name)), StringComparer.OrdinalIgnoreCase);
             var obsolete = (review.TaskIds == null || review.TaskIds.Contains("__catalog__")) 
@@ -119,7 +126,7 @@ namespace Backup.Desktop
                         StoredArchiveObject registered;
                         if (known.TryGetValue(entry.Name, out registered))
                         {
-                            if (!owns(registered.ArchiveId))
+                            if (!owns(registered.ArchiveId) || !selection.Includes(registered.ArchiveId, definition.Id))
                                 continue;
                             if (review.ObsoleteIds.Contains(registered.ArchiveId))
                             {
@@ -173,12 +180,16 @@ namespace Backup.Desktop
 
                         if (stageNames.Contains(definition.Id + "\0" + entry.Name))
                             continue;
-                        string baseName = BackupObjectNaming.ArchiveName(entry.Name);
+                        string baseName = BackupObjectNaming.ArchiveName(entry.Name) ?? entry.Name;
                         ArchiveSummary archive;
-                        ObjectRecord expected = null;
-                        bool canRegister = !BackupObjectNaming.IsTemporary(entry.Name) && archives.TryGetValue(baseName, out archive) && archive.Status != "cleaned";
                         archives.TryGetValue(baseName, out archive);
-                        if (canRegister)
+                        if (archive != null && archive.Status != "cleaned"
+                            ? !selection.Includes(archive.ArchiveId, definition.Id)
+                            : !selection.IncludesUnregisteredName(baseName, definition.Id))
+                            continue;
+                        ObjectRecord expected = null;
+                        bool knownArchive = !BackupObjectNaming.IsTemporary(entry.Name) && archive != null && archive.Status != "cleaned";
+                        if (knownArchive)
                         {
                             Dictionary<string, ObjectRecord> knownObjects;
                             if (!objects.TryGetValue(archive.ArchiveId, out knownObjects))
@@ -187,10 +198,9 @@ namespace Backup.Desktop
                                 objects.Add(archive.ArchiveId, knownObjects);
                             }
 
-                            canRegister = knownObjects.TryGetValue(entry.Name, out expected) && Catalog.CanRestoreInspectedCopy(archive.ArchiveId, expected.Name, definition.Id);
+                            knownObjects.TryGetValue(entry.Name, out expected);
                         }
 
-                        archives.TryGetValue(baseName, out archive);
                         if (archive != null && archive.Status != "cleaned" && !review.ObsoleteIds.Contains(archive.ArchiveId) && !Catalog.HasCompleteArchiveManifest(archive.ArchiveId))
                         {
                             indexed.Add(new IntegrityFinding {
@@ -207,17 +217,17 @@ namespace Backup.Desktop
                             continue;
                         }
 
+                        bool matched = expected != null && entry.Size == expected.Size;
+                        bool canRegister = matched && Catalog.CanRestoreInspectedCopy(archive.ArchiveId, expected.Name, definition.Id);
                         indexed.Add(new IntegrityFinding {
-                            ArchiveId = canRegister ? archive.ArchiveId : 0,
+                            ArchiveId = expected == null ? 0 : archive.ArchiveId,
                             Destination = definition.Id,
                             Folder = folder.Folder,
                             Name = entry.Name,
-                            ExpectedSize = canRegister ? expected.Size : -1,
+                            ExpectedSize = expected == null ? -1 : expected.Size,
                             ActualSize = entry.Size,
-                            Status = canRegister &&
-                            entry.Size == expected.Size ? "unregistered-copy" : "unregistered-managed",
-                            RepairAction = canRegister &&
-                            entry.Size == expected.Size ? "register-copy" : "delete-orphan",
+                            Status = matched ? "unregistered-copy" : expected != null ? "size-or-name-mismatch" : "unregistered-managed",
+                            RepairAction = matched ? canRegister ? "register-copy" : "adopt-copy" : expected != null ? "replace" : "delete-orphan",
                             RequiresManualRepairConfirmation = true
                         });
                     }
@@ -225,7 +235,8 @@ namespace Backup.Desktop
                 // Detached and retired ownership also receives an explicit result
                 // when its physical file has disappeared from a readable directory.
                 var locations = Catalog.ObjectStorageDirectories(definition.Id);
-                var absent = known.Values.Where(value => owns(value.ArchiveId) && !indexed.ContainsName(definition.Id, value.Name, local));
+                var absent = known.Values.Where(value => owns(value.ArchiveId) && selection.Includes(value.ArchiveId, definition.Id) &&
+                    !indexed.ContainsName(definition.Id, value.Name, local));
                 foreach (var group in absent.GroupBy(value =>
                 {
                     string directory;
@@ -288,21 +299,6 @@ namespace Backup.Desktop
                     continue;
                 }
 
-                if (retained && archive.Status == "complete" && (archive.CurrentValidCopies < archive.TargetCopies || !Catalog.HasReadableInspectedManifest(archive.ArchiveId)))
-                {
-                    Catalog.RecordInspectedArchiveProblem(archive.ArchiveId);
-                    indexed.Add(new IntegrityFinding {
-                        ArchiveId = archive.ArchiveId,
-                        ArchiveLevel = true,
-                        Destination = "",
-                        Name = archive.ArchiveName,
-                        Status = "redundancy-shortfall",
-                        RepairAction = "replace",
-                        RequiresManualRepairConfirmation = true
-                    });
-                    continue;
-                }
-
                 if (!new[]
                 {
                     "complete",
@@ -339,25 +335,17 @@ namespace Backup.Desktop
                             RequiresManualRepairConfirmation = true
                         });
                 }
-                else if ((archive.Status == "repair-required" || archive.Status == "redundancy-shortfall") &&
-                    !findings.Any(item => item.RequiresManualRepairConfirmation ||
-                    item.Status.StartsWith("unavailable", StringComparison.Ordinal)))
-                    indexed.Add(new IntegrityFinding {
-                        ArchiveId = archive.ArchiveId,
-                        ArchiveLevel = true,
-                        Destination = "",
-                        Name = archive.ArchiveName,
-                        Status = archive.Status,
-                        RepairAction = archive.CurrentValidCopies >= archive.TargetCopies ? "correct-archive-state" : "replace",
-                        RequiresManualRepairConfirmation = true
-                    });
+                else if (archive.Status != "snapshot-history" && !findings.Any(item => item.RequiresManualRepairConfirmation ||
+                    item.Status.StartsWith("unavailable", StringComparison.Ordinal)) &&
+                    !SelectionCoversArchive(archive, review, topology))
+                    indexed.Add(MissingTargetCopies(archive));
             }
 
             review.Findings.Clear();
             review.Findings.AddRange(indexed.Items);
             if (checkTaskTargets)
                 ReviewLatestTaskTargets(review, topology);
-            review.ManagedUnregistered = review.Findings.Count(item => item.RepairAction == "delete-orphan" || item.RepairAction == "register-copy");
+            review.ManagedUnregistered = review.Findings.Count(item => item.RepairAction == "delete-orphan" || item.Status == "unregistered-copy");
             review.RegistrationAnomalies = review.Findings.Count(item => item.RepairAction == "remove-obsolete-registration" || item.RepairAction == "clear-absent-record");
             review.TaskScope = ReviewScope(review.TaskIds);
             review.Topology = JsonSettings.Encode(topology);
@@ -461,6 +449,7 @@ namespace Backup.Desktop
             var result = new AllBackupCheckResult
             {
                 TaskIds = original.TaskIds,
+                Selection = original.Selection,
                 InventoryStamp = stamp
             };
             result.ObsoleteIds.UnionWith(Catalog.ObsoleteOwnedArchiveIds(scope));
@@ -471,7 +460,7 @@ namespace Backup.Desktop
             foreach (var pair in original.Directories)
             {
                 DestinationDefinition definition;
-                if (!definitions.TryGetValue(pair.Key, out definition))
+                if (!original.Selection.Repositories.Contains(pair.Key) || !definitions.TryGetValue(pair.Key, out definition))
                     continue;
                 var records = new Dictionary<string, WarehouseDirectoryRead>();
                 bool local = RepositoryModules.IsFileSystem(definition.Protocol);
@@ -479,7 +468,7 @@ namespace Backup.Desktop
                 var folders = new HashSet<string>(pair.Value);
                 var registered = Catalog.GetWarehouseObjects(pair.Key);
                 registeredObjects.Add(pair.Key, registered);
-                foreach (var item in registered.Where(item => scope == null || scope.Contains(item.TaskId)))
+                foreach (var item in registered.Where(item => original.Selection.Includes(item.ArchiveId, pair.Key)))
                 {
                     string directory;
                     if (locations.TryGetValue(item.Name, out directory))
@@ -551,7 +540,7 @@ namespace Backup.Desktop
             return true;
         }
 
-        private AllBackupCheckResult ReviewLocalInventory(ISet<string> taskIds, StorageTopology topology)
+        private AllBackupCheckResult ReviewLocalInventory(ISet<string> taskIds, StorageTopology topology, IntegritySelection selection)
         {
             if (taskIds == null)
                 Catalog.RefreshLocalBackupNodes();
@@ -560,10 +549,11 @@ namespace Backup.Desktop
                     Catalog.RefreshLocalBackupNode(task);
             var review = new AllBackupCheckResult
             {
-                TaskIds = taskIds == null ? null : taskIds.ToList()
+                TaskIds = taskIds == null ? null : taskIds.ToList(),
+                Selection = selection
             };
             long stamp = Catalog.InventoryChangeStamp;
-            foreach (var definition in topology.Destinations)
+            foreach (var definition in topology.Destinations.Where(item => selection.Repositories.Contains(item.Id)))
             {
                 bool local = RepositoryModules.IsFileSystem(definition.Protocol);
                 var folders = new HashSet<string>(local ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -778,7 +768,7 @@ namespace Backup.Desktop
                 .Select(item => item.ArchiveId));
             if (ids.Count == 0)
                 return errors;
-            errors.AddRange(new ArchiveMaintenance(Catalog, Adapters()) { Control = ActiveBackup }.ReconcileVolumeTransfers(null, ids));
+            errors.AddRange(new ArchiveMaintenance(Catalog, Adapters()) { Control = ActiveBackup, IncludeReconciliationTarget = review.Selection.Includes }.ReconcileVolumeTransfers(null, ids));
             // Unreferenced stopped outputs stay unfinished until orphan cleanup;
             // they must not become current files merely because repair was clicked.
             return errors;
@@ -799,7 +789,22 @@ namespace Backup.Desktop
         )
         {
             using (BeginMaintenanceSearch())
-                return RepairCheckedBackupsCore(workspace, taskIds, report, progress, cleanupProgress);
+            {
+                var context = maintenanceSearch.Value;
+                var previous = context.RepairUploads;
+                var previousSelection = context.RepairSelection;
+                var previousCopies = context.ObservedRepairCopies;
+                try
+                {
+                    return RepairCheckedBackupsCore(workspace, taskIds, report, progress, cleanupProgress);
+                }
+                finally
+                {
+                    context.RepairUploads = previous;
+                    context.RepairSelection = previousSelection;
+                    context.ObservedRepairCopies = previousCopies;
+                }
+            }
         }
 
         private IList<string> RepairCheckedBackupsCore(WorkspaceDefinition workspace, ISet<string> taskIds, Action<string> report, Action<DesktopProgress> progress, Action<CleanupProgress> cleanupProgress)
@@ -833,11 +838,19 @@ namespace Backup.Desktop
                 if (pendingRepairs.Count != pendingBefore)
                     SaveRepairQueue(pendingRepairs);
                 var topology = Catalog.LoadTopology();
+                var repairUploads = new RepairUploadScope(topology, report);
+                maintenanceSearch.Value.RepairUploads = repairUploads;
+                var selection = SelectIntegrityBackups(topology, taskIds, workspace);
+                maintenanceSearch.Value.RepairSelection = selection;
                 var review = lastIntegrityReview;
-                if (review == null || !review.Completed || review.TaskScope != ReviewScope(taskIds) || review.Topology != JsonSettings.Encode(topology))
-                    review = ReviewLocalInventory(taskIds, topology);
+                if (review == null || !review.Completed || review.TaskScope != ReviewScope(taskIds) || review.Topology != JsonSettings.Encode(topology) ||
+                    review.Selection.Configuration != selection.Configuration)
+                    review = ReviewLocalInventory(taskIds, topology, selection);
                 else if (taskDeletesAttempted || review.RecoveryRevision != Catalog.RecoveryRevision)
+                {
+                    review.Selection = selection;
                     review = ReviewCommittedInventory(review, topology, checkTaskTargets: false);
+                }
                 if (RetryFailedRepairDirectories(review, topology, report))
                     review = ReviewCommittedInventory(review, topology, checkTaskTargets: false);
                 var policyErrors = new List<string>();
@@ -864,9 +877,9 @@ namespace Backup.Desktop
                 errors.AddRange(policyErrors);
                 errors.AddRange(rotationErrors);
                 errors.AddRange(taskDeleteErrors);
-                var uploadFindings = CheckPendingUploads(taskIds, true, review.ObsoleteIds, false, true);
+                var uploadFindings = CheckPendingUploads(taskIds, true, review.ObsoleteIds, false, true, selection);
                 QueuePendingUploadDamage(workspace, uploadFindings);
-                errors.AddRange(DiscardInactiveUploadTemporaries(taskIds, report, OperationCancellation));
+                errors.AddRange(DiscardInactiveUploadTemporaries(taskIds, report, OperationCancellation, selection: selection));
                 review.ObsoleteIds.RemoveWhere(id => Catalog.ArchiveHasCurrentFiles(id));
                 foreach (long id in review.ObsoleteIds)
                     try
@@ -897,9 +910,13 @@ namespace Backup.Desktop
                     .Select(item => item.ArchiveId));
                 repairIds.UnionWith(uploadFindings.Where(item => item.RepairAction == "replace" && !detailedArchives.Contains(item.ArchiveId)).Select(item => item.ArchiveId));
                 repairIds.ExceptWith(Catalog.DeferredVersionMetadataIds());
+                maintenanceSearch.Value.ObservedRepairCopies = new HashSet<Tuple<string, string>>(review.Findings.Where(finding => finding.RepairAction == "adopt-copy")
+                    .Select(finding => Tuple.Create(finding.Destination, finding.Name)));
                 errors.AddRange(RunConfirmedRepairs(workspace, report, IntegrityTaskIds(taskIds), progress, cleanupProgress, false, true, repairIds, false, true));
                 // Reclassify entries exposed by intent cleanup or unregistration using
                 // committed inventory changes, without repeating directory enumeration.
+                if (review.RecoveryRevision != Catalog.RecoveryRevision)
+                    review.Selection = SelectIntegrityBackups(topology, taskIds, workspace);
                 var residual = ReviewCommittedInventory(review, topology);
                 var attempted = new HashSet<string>(review.Findings.Where(item => item.RepairAction == "delete-orphan").Select(item => item.Destination + "\0" + item.Folder + "\0" + item.Name));
                 var newOrphans = new AllBackupCheckResult
@@ -1030,7 +1047,7 @@ namespace Backup.Desktop
                     Catalog.FinishDeferredVersionDeletions(versionDeletions);
 
                 lastIntegrityReview = final;
-                return errors.Distinct().ToList();
+                return repairUploads.Messages.Concat(errors).Distinct().ToList();
             }
             finally
             {

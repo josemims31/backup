@@ -83,7 +83,7 @@ namespace Backup.Desktop
             }));
         }
 
-        private bool RebuildFileReplicaArchive(long id, BackupTaskDefinition task, Action<string> report)
+        private bool RebuildFileReplicaArchive(long id, BackupTaskDefinition task, Action<string> report, IList<string> targets = null)
         {
             if (Catalog.HasOutstandingTransfer(id) || Catalog.GetLocalBackupNodes(task.Id).Any(node => Catalog.ReadLocalBackupNode(node.Id).ArchiveIds.Contains(id)))
                 return false;
@@ -135,7 +135,9 @@ namespace Backup.Desktop
             volume -= volume % 4096;
             if (volume < 4096)
                 throw new IOException("内存不足，已保留原版本。");
-            var policy = OriginalRepackPolicy(Catalog.GetArchive(id));
+            var policy = targets == null ? OriginalRepackPolicy(Catalog.GetArchive(id)) : new RepackPolicy {
+                Roots = targets.ToList(), Copies = targets.Count, Password = Catalog.GetArchivePassword(id)
+            };
             var replacement = new Dictionary<string, RepackedFile>(StringComparer.Ordinal);
             var touched = new HashSet<long>();
             var result = new WarehouseCompactionResult();
@@ -165,7 +167,10 @@ namespace Backup.Desktop
             }
             foreach (var state in states.Where(state => state.References.Contains(id)))
             {
-                RepackNodeBatch(new[] { state }, OriginalRepackPolicy(Catalog.GetArchive(state.Node.ArchiveId)), replacement, new HashSet<long> { id }, result, touched, volume, report);
+                var nodePolicy = targets == null ? OriginalRepackPolicy(Catalog.GetArchive(state.Node.ArchiveId)) : new RepackPolicy {
+                    Roots = task.TargetIds.ToList(), Copies = task.RequiredCopies, Password = Catalog.GetArchivePassword(state.Node.ArchiveId)
+                };
+                RepackNodeBatch(new[] { state }, nodePolicy, replacement, new HashSet<long> { id }, result, touched, volume, report);
                 if (result.Errors.Count > 0)
                     throw new IOException(string.Join("；", result.Errors));
             }
