@@ -201,14 +201,25 @@ namespace Backup.Core
 
         public List<ArchivePlacement> VolumePlacements(long id)
         {
+            return ReadVolumePlacements(id, false);
+        }
+
+        private List<ArchivePlacement> ReadVolumePlacements(long id, bool observeStorage)
+        {
             lock (gate)
-                return database.Query("SELECT group_id,destination_id,reserved,stored,status,error FROM placements WHERE archive_id=?", id).Select(row => new ArchivePlacement {
+                return database.Query("SELECT p.group_id,p.destination_id,p.reserved,p.stored,p.status,p.error,CASE WHEN ?=1 THEN EXISTS(" +
+                    "SELECT 1 FROM objects o JOIN object_copies c ON c.name=o.name LEFT JOIN current_warehouse_usage u ON u.destination_id=c.destination_id " +
+                    "WHERE o.archive_id=p.archive_id AND c.destination_id=p.destination_id AND c.group_id=p.group_id AND c.state<>'deleted' AND " +
+                    "(u.destination_id IS NULL AND c.state<>'missing' OR u.destination_id IS NOT NULL AND EXISTS(SELECT 1 FROM warehouse_usage_files f WHERE f.destination_id=c.destination_id " +
+                    "AND f.name=CASE u.ignore_case WHEN 1 THEN UPPER(c.name) ELSE c.name END))) ELSE 0 END FROM placements p WHERE p.archive_id=?", observeStorage, id)
+                    .Select(row => new ArchivePlacement {
                     GroupId = (string)row[0],
                     DestinationId = (string)row[1],
                     ReservedBytes = (long)row[2],
                     StoredBytes = (long)row[3],
                     Status = (string)row[4],
-                    Error = (string)row[5]
+                    Error = (string)row[5],
+                    HasStoredObjects = (long)row[6] != 0
                 })
                     .ToList();
         }

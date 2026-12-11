@@ -222,6 +222,7 @@ namespace Backup.Core
         public string DestinationId;
         public long ReservedBytes;
         public long StoredBytes;
+        internal bool HasStoredObjects;
         public string Status;
         public string Error;
     }

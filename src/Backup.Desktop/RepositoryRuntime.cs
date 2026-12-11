@@ -525,6 +525,7 @@ namespace Backup.Desktop
         {
             if (results.Count == 0)
                 return;
+            catalog.ObserveWarehouseFileChanges(results);
             Invalidate(results);
             lock (gate)
             {

@@ -790,11 +790,16 @@ namespace Backup.Core
                 foreach (var stage in stages)
                 {
                     var plan = catalog.ResumeReplica(stage);
-                    usage.Single(u => u.DestinationId == stage.DestinationId).ReservedBytes -= plan.Placements[0].ReservedBytes;
+                    usage.Single(u => u.DestinationId == stage.DestinationId).ReservedBytes -= plan.Placements[0].ReservedBytes + catalog.ReplicaCapacityGap(stage);
                 }
 
+                var capacityCredits = catalog.ArchiveCapacityCredits(id);
                 foreach (var u in usage)
-                    u.UsedBytes -= existing.Where(c => c.DestinationId == u.DestinationId).Sum(c => c.Object.Size);
+                {
+                    long credit;
+                    if (capacityCredits.TryGetValue(u.DestinationId, out credit))
+                        u.UsedBytes -= credit;
+                }
                 var selected = GroupAllocator.Plan(
                     targets,
                     usage,

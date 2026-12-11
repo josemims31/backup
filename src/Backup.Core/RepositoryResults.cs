@@ -167,10 +167,8 @@ namespace Backup.Core
             }
         }
 
-        private void RepositoryObjectCommitted(string destination, string name, long size, long archiveId, bool exists, string folder = null, string taskId = null)
+        private void RepositoryObjectCommitted(string destination, string name, long size, long archiveId, bool exists, string folder = null, string taskId = null, bool observeUsage = true)
         {
-            if (pendingRepositoryResults == null)
-                return;
             var rows = database.Query("SELECT protocol,location FROM destinations WHERE id=?", destination);
             if (rows.Count == 0)
                 return;
@@ -180,7 +178,7 @@ namespace Backup.Core
                 name) ??
                 "");
             bool filesystem = RepositoryModules.IsFileSystem(protocol);
-            pendingRepositoryResults.Add(new RepositoryObjectResult {
+            var result = new RepositoryObjectResult {
                 DestinationId = destination,
                 Folder = effectiveFolder,
                 Name = name,
@@ -188,7 +186,11 @@ namespace Backup.Core
                 ArchiveId = archiveId,
                 Exists = exists,
                 IgnoreCase = filesystem
-            });
+            };
+            if (observeUsage)
+                ApplyWarehouseFileChange(result);
+            if (pendingRepositoryResults != null)
+                pendingRepositoryResults.Add(result);
             RepositoryStatusChanged(CatalogChange.Archives, taskId);
         }
     }

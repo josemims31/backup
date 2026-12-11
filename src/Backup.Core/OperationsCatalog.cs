@@ -386,6 +386,7 @@ namespace Backup.Core
                 {
                     string destination = group.DestinationIds.Single();
                     database.Execute("UPDATE destinations SET enabled=0 WHERE id=?", destination);
+                    database.Execute("DELETE FROM warehouse_usage WHERE destination_id=?", destination);
                     database.Execute("INSERT OR REPLACE INTO resource_retirements(kind,id,mode,state,error) VALUES('destination',?,?,?,'')", destination, mode, detach ? "complete" : "pending");
                     database.Execute("INSERT OR IGNORE INTO retirement_archives(kind,id,archive_id) SELECT 'destination',?,archive_id FROM placements WHERE destination_id=? AND stored>0", destination, destination);
                 }
@@ -441,7 +442,10 @@ namespace Backup.Core
                     throw new ArgumentException("Replica credit exceeds archive size.");
                 var usage = GetUsage().Single(u => u.DestinationId == destinationId);
                 var destination = LoadTopology().Destinations.Single(d => d.Id == destinationId);
-                if (destination.Retired || !destination.Enabled || (decimal)usage.UsedBytes + usage.ReservedBytes + reservation > destination.MaxBytes)
+                long occupied;
+                ArchiveCapacityCredits(archiveId).TryGetValue(destinationId, out occupied);
+                long capacityReservation = budget - Math.Min(existingCredit, occupied);
+                if (destination.Retired || !destination.Enabled || (decimal)usage.UsedBytes + usage.ReservedBytes + capacityReservation > destination.MaxBytes)
                     throw new IOException("迁移目标容量不足或不再接收新数据。");
                 string shadow = "transfer:" + Guid.NewGuid().ToString("N");
                 database.Execute("INSERT INTO groups(id,name,notes) VALUES(?,?,'internal-transfer')", shadow, shadow);

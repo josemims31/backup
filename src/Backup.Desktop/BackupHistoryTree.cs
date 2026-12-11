@@ -123,6 +123,11 @@ namespace Backup.Desktop
             return (row.ReplicaOf > 0 ? row.ReplicaOf : row.ArchiveId).ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + row.Path.ToUpperInvariant();
         }
 
+        private static bool HasStoredObjects(FileHistoryRow copy)
+        {
+            return !string.IsNullOrEmpty(copy.DestinationId) && (copy.HasStoredObjects ?? copy.PlacementStatus == "complete");
+        }
+
         public static List<BackupHistoryNode> BuildFolders(
             IEnumerable<FileHistoryRow> visible,
             WorkspaceDefinition workspace,
@@ -264,7 +269,7 @@ namespace Backup.Desktop
                 foreach (var row in pair.Value)
                 {
                     var copies = available[FileKey(row)];
-                    ids.UnionWith(copies.Select(copy => copy.DestinationId));
+                    ids.UnionWith(copies.Where(HasStoredObjects).Select(copy => copy.DestinationId));
                     string state = taskHealth.File(copies);
                     fileStates.Add(row, state);
                     summary.Include(row, state);
@@ -352,7 +357,7 @@ namespace Backup.Desktop
                             Replicas = replicas,
                             WarehouseNames = string.Join(
                                 "；",
-                                replicas.Select(value =>
+                                replicas.Where(HasStoredObjects).Select(value =>
                             {
                                 BackupGroupDefinition leaf;
                                 groups.TryGetValue("single:" + value.DestinationId, out leaf);

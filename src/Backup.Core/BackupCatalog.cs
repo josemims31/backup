@@ -76,6 +76,7 @@ namespace Backup.Core
                 InitializeOperationsSchema();
                 InitializeRaidSchema();
                 InitializeVolumeSchema();
+                InitializeWarehouseCapacity();
                 InitializeRecoverySchema();
                 InitializeOpenListUploads();
                 InitializeNodeSchema();
@@ -150,9 +151,6 @@ namespace Backup.Core
                         continue;
                     }
 
-                    long used = Scalar("SELECT used_bytes FROM destinations WHERE id=?", member.Id);
-                    if (replacement.MaxBytes < (decimal)used + reserved)
-                        throw new InvalidOperationException("Quota is below used and reserved capacity.");
                     bool changed = member.Protocol != replacement.Protocol || member.Location != replacement.Location;
                     bool connectionOnly = RemotePath.IsSftpPortChange(member, replacement);
                     if (changed && connectionOnly &&
@@ -233,7 +231,11 @@ namespace Backup.Core
         public IList<DestinationUsage> GetUsage()
         {
             lock (gate)
-                return database.Query("SELECT d.id,d.used_bytes,coalesce((SELECT sum(p.reserved) FROM placements p WHERE p.destination_id=d.id AND p.reserved>0),0) FROM destinations d ORDER BY d.id")
+                return database.Query("SELECT d.id,COALESCE(u.used_bytes,d.used_bytes)," +
+                    "COALESCE((SELECT SUM(p.reserved) FROM placements p WHERE p.destination_id=d.id AND p.reserved>0),0)+" +
+                    "COALESCE((SELECT SUM(c.registered_bytes-c.occupied_bytes) FROM replica_stages s JOIN warehouse_copy_capacity c ON " +
+                    "c.archive_id=s.archive_id AND c.destination_id=s.destination_id AND c.group_id<>s.shadow_group WHERE s.destination_id=d.id),0) " +
+                    "FROM destinations d LEFT JOIN current_warehouse_usage u ON u.destination_id=d.id ORDER BY d.id")
                     .Select(r => new DestinationUsage {
                     DestinationId = (string)r[0],
                     UsedBytes = (long)r[1],
@@ -573,7 +575,11 @@ namespace Backup.Core
             {
                 database.Snapshot(path);
                 using (var copy = new SqliteDatabase(path))
+                {
+                    copy.Execute("DELETE FROM warehouse_usage_files");
+                    copy.Execute("DELETE FROM warehouse_usage");
                     copy.Execute("INSERT OR REPLACE INTO settings(key,value) VALUES('recovery_snapshot_v1','1')");
+                }
             }
         }
 

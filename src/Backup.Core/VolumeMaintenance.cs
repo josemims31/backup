@@ -44,8 +44,8 @@ namespace Backup.Core
                     targets.PolicyRoots = targets.Groups.Where(g => !g.Retired).Select(g => g.Id).ToList();
                 var usage = GetUsage();
                 var byDestination = usage.ToDictionary(value => value.DestinationId);
-                foreach (var copy in GetCopies(id))
-                    byDestination[copy.DestinationId].UsedBytes -= copy.Object.Size;
+                foreach (var credit in ArchiveCapacityCredits(id))
+                    byDestination[credit.Key].UsedBytes -= credit.Value;
                 var objects = GetObjects(id);
                 if (!HasCompleteArchiveManifest(id))
                     throw new IOException("压缩包分卷清单缺失或不完整，已保留现有文件及版本引用。");

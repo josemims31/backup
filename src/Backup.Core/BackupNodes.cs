@@ -500,7 +500,7 @@ namespace Backup.Core
                     var a = GetArchive(batch.Key);
                     if (a.TaskId != node.TaskId)
                         throw new IOException("备份版本引用了其他任务的数据包。");
-                    var registered = VolumePlacements(batch.Key);
+                    var registered = ReadVolumePlacements(batch.Key, true);
                     var places = registered.Where(place => place.StoredBytes > 0 || node.LocalOnly).ToList();
                     string status = a.Status;
                     if (node.LocalOnly && status == "failed")
@@ -527,6 +527,7 @@ namespace Backup.Core
                                 FileState = "current",
                                 ArchiveStatus = status,
                                 ArchivePlacements = registered,
+                                HasStoredObjects = p.HasStoredObjects,
                                 GroupId = p.GroupId,
                                 DestinationId = p.DestinationId,
                                 PlacementStatus = p.Status

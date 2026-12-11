@@ -321,6 +321,7 @@ namespace Backup.Desktop
             var resultsGate = new object();
             var reportsGate = new object();
             var destinations = topology.Destinations.Where(d => selection.Repositories.Contains(d.Id)).ToList();
+            long capacitySequence = Catalog.WarehouseFileSequence;
             try
             {
                 Parallel.ForEach(
@@ -416,6 +417,18 @@ namespace Backup.Desktop
                 var failures = error.Flatten().InnerExceptions;
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures.FirstOrDefault(failure => !(failure is OperationCanceledException)) ?? failures[0]).Throw();
                 throw;
+            }
+
+            if (taskIds == null)
+            {
+                OperationCancellation.ThrowIfCancellationRequested();
+                var measured = destinations.Where(destination => snapshots[destination.Id].Values.All(folder => folder.Entries != null &&
+                    folder.Entries.All(entry => entry.Directory || entry.Size >= 0))).ToList();
+                var files = measured.SelectMany(destination => snapshots[destination.Id].Values.SelectMany(folder => folder.Entries
+                    .Where(entry => !entry.Directory).Select(entry => new RepositoryObjectResult {
+                        DestinationId = destination.Id, Folder = folder.Record.Folder, Name = entry.Name, Size = entry.Size, Exists = true
+                    }))).ToList();
+                Catalog.RecordInspectedWarehouseUsage(measured, files, capacitySequence);
             }
 
             var metadataAdapters = new Dictionary<string, InventoryMetadataDestination>();

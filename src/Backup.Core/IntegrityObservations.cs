@@ -156,7 +156,7 @@ namespace Backup.Core
                 database.Execute("UPDATE destinations SET used_bytes=used_bytes+? WHERE id=?", size, destination);
                 database.Execute("UPDATE placements SET stored=stored+?,status=CASE WHEN reserved>0 THEN status ELSE 'complete' END WHERE archive_id=? AND group_id=? AND destination_id=?", size, id, group, destination);
                 RepositoryStatusChanged(CatalogChange.Archives, GetArchive(id).TaskId);
-                RepositoryObjectCommitted(destination, name, size, id, true);
+                RepositoryObjectCommitted(destination, name, size, id, true, observeUsage: false);
                 return true;
             });
         }
