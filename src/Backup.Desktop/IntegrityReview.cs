@@ -815,6 +815,8 @@ namespace Backup.Desktop
             try
             {
                 var rotationErrors = new List<string>();
+                if (taskIds == null && Catalog.ClearRemovedWarehouseReferences() && report != null)
+                    report("已清理手动移除仓库的副本登记");
                 var versionDeletions = RepairDeferredVersionDeletions(taskIds, report, rotationErrors);
                 foreach (var task in workspace.Tasks.Where(t => (taskIds == null || taskIds.Contains(t.Id)) && Catalog.TaskHasNodes(t.Id)))
                     rotationErrors.AddRange(RecycleTaskNodes(task, DateTime.UtcNow, report));

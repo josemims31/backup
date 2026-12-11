@@ -34,7 +34,7 @@ namespace Backup.Desktop
                     if (scope != null && row.ArchivePlacements != null)
                         foreach (var placement in row.ArchivePlacements)
                             if (placement.StoredBytes == 0 && !placement.GroupId.StartsWith("transfer:", StringComparison.Ordinal) &&
-                                HistoryStatus.NeedsRepair(placement.Status))
+                                (HistoryStatus.NeedsRepair(placement.Status) || placement.Status == "detached" && !scope.Contains(placement.DestinationId)))
                             {
                                 if (scope.Contains(placement.DestinationId))
                                 {
