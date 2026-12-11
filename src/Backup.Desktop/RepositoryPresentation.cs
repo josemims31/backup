@@ -299,10 +299,17 @@ namespace Backup.Desktop
             CurrentTask = Workspace.Tasks.FirstOrDefault(t => !t.Deleted && t.Id == id) ?? Workspace.Tasks.FirstOrDefault(t => !t.Deleted);
         }
 
-        private void ApplyCommittedChanges()
+        private void ApplyCommittedChanges(bool refreshTaskHistory = false)
         {
+            int historyGeneration = historyBuildGeneration;
             Backend.FlushRepositoryResults();
             ApplyRepositoryPresentation();
+            if (refreshTaskHistory && !disposed && !closeAfterWork && !historyDirty && HistoryLoading.IsCompleted && historyGeneration == historyBuildGeneration &&
+                Control<TabControl>("Tabs").SelectedIndex == 3 && IsFolderHistoryView)
+            {
+                HistoryLoading = RebuildHistoryAsync(false, onlyLoadedRows: true);
+                ObserveHistoryLoading(HistoryLoading);
+            }
         }
 
         private string ConnectionStateFor(StorageTopology topology, IEnumerable<string> ids, IDictionary<string, Tuple<string, string>> connections)

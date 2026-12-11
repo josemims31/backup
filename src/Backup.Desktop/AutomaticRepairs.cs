@@ -158,7 +158,7 @@ namespace Backup.Desktop
                 Backend.ActiveBackup.Checkpoint(false);
                 operationGeneration++;
                 string summary = errors.Count == 0 ? "检查与自动修复完成。检查发现 " + repair.Item2 + " 个待处理备份包。" : "操作未完成：检查与自动修复结束，以下项目待重试：\n" + string.Join("\n", errors);
-                ApplyCommittedChanges();
+                ApplyCommittedChanges(refreshTaskHistory: true);
                 var review = Backend.LastIntegrityReview;
                 PublishHistoryCheckSummary(taskIds, review == null ? result.Errors.Count : review.Errors.Count, errors.Count, repair.Item3.Item1, repair.Item3.Item2);
                 SetOperationText(summary, errors.Count == 0 ? OperationState.Succeeded : OperationState.Failed);

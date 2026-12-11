@@ -500,13 +500,14 @@ namespace Backup.Core
                     var a = GetArchive(batch.Key);
                     if (a.TaskId != node.TaskId)
                         throw new IOException("备份版本引用了其他任务的数据包。");
-                    var places = database.Query("SELECT group_id,destination_id,status FROM placements WHERE archive_id=? AND (stored>0 OR ?=1)", batch.Key, node.LocalOnly);
+                    var registered = VolumePlacements(batch.Key);
+                    var places = registered.Where(place => place.StoredBytes > 0 || node.LocalOnly).ToList();
                     string status = a.Status;
                     if (node.LocalOnly && status == "failed")
                         status = HasCompleteArchiveManifest(batch.Key) && HasOutstandingTransfer(batch.Key) ? "reconcile-required" : "interrupted";
                     // Keep an unavailable entry visible even if no copy is left.
                     if (places.Count == 0)
-                        places.Add(new object[] { "", "", "unavailable" });
+                        places.Add(new ArchivePlacement { GroupId = "", DestinationId = "", Status = "unavailable" });
                     foreach (var file in batch)
                     {
                         long original;
@@ -525,9 +526,10 @@ namespace Backup.Core
                                 ArchiveName = a.ArchiveName,
                                 FileState = "current",
                                 ArchiveStatus = status,
-                                GroupId = (string)p[0],
-                                DestinationId = (string)p[1],
-                                PlacementStatus = (string)p[2]
+                                ArchivePlacements = registered,
+                                GroupId = p.GroupId,
+                                DestinationId = p.DestinationId,
+                                PlacementStatus = p.Status
                             });
                     }
                 }

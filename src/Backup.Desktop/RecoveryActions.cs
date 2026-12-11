@@ -146,7 +146,7 @@ namespace Backup.Desktop
                 var errors = result.Item1;
                 Backend.ActiveBackup.Checkpoint(false);
                 operationGeneration++;
-                ApplyCommittedChanges();
+                ApplyCommittedChanges(refreshTaskHistory: true);
                 int failures = errors.Count(error => !error.Contains("上传结果待确认") && !error.Contains("暂不可访问") && !error.Contains("上传结果仍未核对") && !error.Contains("暂时无法核对"));
                 PublishHistoryCheckSummary(null, 0, failures, result.Item2.Item1, result.Item2.Item2);
                 SetOperationText(

@@ -912,7 +912,7 @@ namespace Backup.Desktop
             }
         }
 
-        private async Task RebuildHistoryAsync(bool readSelectedWarehouse)
+        private async Task RebuildHistoryAsync(bool readSelectedWarehouse, bool onlyLoadedRows = false)
         {
             int generation = ++historyBuildGeneration;
             UpdateRemoteTaskActions();
@@ -942,7 +942,10 @@ namespace Backup.Desktop
             var topology = Backend.Catalog.LoadTopology();
             var workspace = JsonSettings.Decode(JsonSettings.Encode(Workspace), new WorkspaceDefinition());
             HashSet<string> members = warehouse == null || string.IsNullOrEmpty(warehouse.Id) ? null : new HashSet<string>(topology.ResolveDestinations(warehouse.Id));
+            var review = deferIntegrityPresentation ? null : Backend.LastIntegrityReview;
             bool reload = historyDirty || historyTaskId != taskId || historyNodeId != selectedNodeId;
+            if (onlyLoadedRows && reload)
+                return;
             var previous = history;
             if (Grid("HistoryPreview").Items.Count == 0)
                 SetHistoryItems(new List<BackupHistoryNode>(), "正在读取本地清单");
@@ -977,7 +980,8 @@ namespace Backup.Desktop
                 else
                     rows = previous;
                 var visible = rows.Where(h => members == null || members.Contains(h.DestinationId));
-                return BackupHistoryTree.BuildFolders(visible, workspace, topology, rows, null, Backend.HistoryEntryPaths(workspace));
+                var currentReview = review != null && review.Completed && review.Selection != null && review.CatalogStamp == Backend.Catalog.DataChangeStamp ? review : null;
+                return BackupHistoryTree.BuildFolders(visible, workspace, topology, rows, members, Backend.HistoryEntryPaths(workspace), currentReview);
             });
             if (disposed || generation != historyBuildGeneration || !IsFolderHistoryView)
                 return;

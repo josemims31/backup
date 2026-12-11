@@ -9,6 +9,7 @@ namespace Backup.Core
         public long ArchiveId, Size, Modified;
         public long ReplicaOf;
         public IList<FileHistoryRow> AlternativeCopies;
+        public IList<ArchivePlacement> ArchivePlacements;
         public string TaskId, Path, SourcePath, EntryPath, ContentPath, ArchiveName, FileState, ArchiveStatus, GroupId, DestinationId, PlacementStatus;
         public string StoredEntryPath
         {

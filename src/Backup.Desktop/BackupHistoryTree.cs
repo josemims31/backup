@@ -132,11 +132,19 @@ namespace Backup.Desktop
             Func<FileHistoryRow, string> entryPath = null
         )
         {
+            var destinations = destinationId == null ? null : new HashSet<string>(StringComparer.Ordinal) { destinationId };
+            return BuildFolders(visible, workspace, topology, allReplicas, destinations, entryPath, null);
+        }
+
+        internal static List<BackupHistoryNode> BuildFolders(IEnumerable<FileHistoryRow> visible, WorkspaceDefinition workspace,
+            StorageTopology topology, IEnumerable<FileHistoryRow> allReplicas, ISet<string> destinations,
+            Func<FileHistoryRow, string> entryPath, AllBackupCheckResult review)
+        {
             var rows = visible.ToList();
             var replicas = (allReplicas ?? rows).ToLookup(row => row.TaskId);
             var result = new List<BackupHistoryNode>();
             foreach (var task in rows.GroupBy(row => row.TaskId))
-                result.AddRange(BuildTaskFolders(task, workspace, topology, replicas[task.Key], destinationId, entryPath));
+                result.AddRange(BuildTaskFolders(task, workspace, topology, replicas[task.Key], destinations, entryPath, review));
             return result;
         }
 
@@ -145,18 +153,26 @@ namespace Backup.Desktop
             WorkspaceDefinition workspace,
             StorageTopology topology,
             IEnumerable<FileHistoryRow> allReplicas,
-            string destinationId,
-            Func<FileHistoryRow, string> entryPath
+            ISet<string> destinationsFilter,
+            Func<FileHistoryRow, string> entryPath,
+            AllBackupCheckResult review
         )
         {
             var rows = visible.Where(row => !row.GroupId.StartsWith("transfer:", StringComparison.Ordinal)).ToList();
-            var available = (allReplicas ?? rows).Where(row => !row.GroupId.StartsWith("transfer:", StringComparison.Ordinal)).GroupBy(FileKey).ToDictionary(group => group.Key, group => group.OrderBy(row => row.PlacementStatus == "complete" ? 0 : 1)
+            var replicaRows = allReplicas.Where(row => !row.GroupId.StartsWith("transfer:", StringComparison.Ordinal));
+            var available = replicaRows.GroupBy(FileKey).ToDictionary(group => group.Key, group => group.OrderBy(row => row.PlacementStatus == "complete" ? 0 : 1)
                 .ToList());
             var unique = rows.GroupBy(FileKey).Select(group => group.OrderBy(row => row.PlacementStatus == "complete" ? 0 : 1).First()).ToList();
             if (unique.Count == 0)
                 return new List<BackupHistoryNode>();
             string taskId = unique[0].TaskId;
             var definition = workspace.Tasks.FirstOrDefault(task => task.Id == taskId);
+            var activeTargets = definition == null || definition.Deleted ? null : new HashSet<string>(topology.Groups
+                .Where(group => !group.Retired && definition.TargetIds.Contains(group.Id))
+                .SelectMany(group => topology.ResolveDestinations(group.Id, false)), StringComparer.Ordinal);
+            if (activeTargets != null && activeTargets.Count == 0)
+                activeTargets = null;
+            var taskHealth = new TaskHistoryHealth(replicaRows, activeTargets, destinationsFilter, review);
             string rootName = taskId == "__catalog__" ? "数据库" : definition == null ? taskId : definition.Name;
             var root = new BackupHistoryNode
             {
@@ -240,10 +256,22 @@ namespace Backup.Desktop
 
             var locations = new Dictionary<BackupHistoryNode, HashSet<string>>();
             var health = new Dictionary<BackupHistoryNode, HistoryStatusSummary>();
+            var fileStates = new Dictionary<FileHistoryRow, string>();
             foreach (var pair in files)
-                locations[pair.Key] = new HashSet<string>(pair.Value.SelectMany(row => available[FileKey(row)]).Select(row => row.DestinationId));
-            foreach (var pair in files)
-                health[pair.Key] = HistoryStatus.Summarize(pair.Value.SelectMany(row => available[FileKey(row)]), destinationId);
+            {
+                var ids = new HashSet<string>();
+                var summary = new HistoryStatusSummary();
+                foreach (var row in pair.Value)
+                {
+                    var copies = available[FileKey(row)];
+                    ids.UnionWith(copies.Select(copy => copy.DestinationId));
+                    string state = taskHealth.File(copies);
+                    fileStates.Add(row, state);
+                    summary.Include(row, state);
+                }
+                locations[pair.Key] = ids;
+                health[pair.Key] = summary;
+            }
             var order = new List<BackupHistoryNode>();
             var pending = new Stack<BackupHistoryNode>();
             pending.Push(root);
@@ -312,7 +340,7 @@ namespace Backup.Desktop
                         BackupTaskDefinition task;
                         tasks.TryGetValue(row.TaskId, out task);
                         string taskName = row.TaskId == "__catalog__" ? "数据库" : task == null ? row.TaskId : task.Name + (task.Deleted ? "（已删除）" : "");
-                        string state = HistoryStatus.File(row, replicas, destinationId);
+                        string state = HistoryStatus.File(row, fileStates[row]);
                         var node = new BackupHistoryNode
                         {
                             File = row,

@@ -532,7 +532,7 @@ namespace Backup.Desktop
             {
                 var result = await ReadIntegrityCheckAsync(taskIds, true);
                 operationGeneration++;
-                ApplyCommittedChanges();
+                ApplyCommittedChanges(refreshTaskHistory: true);
                 string text = "检查完成：读取 " + result.Folders + " 个目录、" + result.Entries + " 项，核对 " + result.Findings.Count(f => !f.ArchiveLevel && f.ArchiveId > 0) + " 个分卷副本；" + result.RepairItems +
                     " 项待修复，" +
                     result.Findings.Count(f => f.Status.StartsWith("unavailable")) +
